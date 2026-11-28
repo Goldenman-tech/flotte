@@ -1,0 +1,153 @@
+# Compile l'APK Flotte gratuitement sur les serveurs de GitHub
+# et le publie (avec version.json) pour la mise à jour automatique.
+#
+# Se lance tout seul à chaque envoi de code, ou à la main :
+# onglet Actions > "Construire et publier l'APK" > Run workflow.
+name: Construire et publier l'APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Nouveautés de cette version (affichées aux utilisateurs)"
+        required: false
+        default: "Améliorations et corrections."
+      obligatoire:
+        description: "Mise à jour obligatoire ?"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Le code peut arriver emballé dans bundle/flotte.tgz.b64 (envoi depuis le navigateur).
+      # On le déballe et on l'enregistre dans le dépôt en fichiers normaux.
+      - name: Déballer le code envoyé
+        run: |
+          if [ -f bundle/flotte.tgz.b64 ]; then
+            base64 -d bundle/flotte.tgz.b64 | tar -xzf -
+            git rm -q -r bundle
+            git config user.name "Flotte Bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A -- . ':!.github'
+            git commit -q -m "Mise à jour du code de l'application" && git push -q || echo "Rien à enregistrer"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Vérifier les secrets
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ] && [ -n "$KEYSTORE_BASE64" ]; then
+            echo "PUBLISH=1" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH=0" >> "$GITHUB_ENV"
+            echo "::warning::Secrets manquants : l'APK est compilé pour vérification mais pas publié."
+          fi
+
+      # La même clé de signature doit servir pour toutes les versions,
+      # sinon Android refuse d'installer la mise à jour par-dessus.
+      - name: Clé de signature
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+            echo "NEW_KEY=0" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -keystore ~/.android/debug.keystore -alias androiddebugkey \
+              -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Goldenman Technologies, O=Goldenman Technologies, C=CM"
+            base64 -w0 ~/.android/debug.keystore > keystore-base64.txt
+            echo "NEW_KEY=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Générer les fichiers Android manquants
+        run: flutter create --platforms=android --org com.goldenman --project-name flotte .
+
+      - name: Dépendances
+        run: flutter pub get
+
+      - name: Analyse du code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib test/ledger_test.dart
+
+      - name: Tests de la logique des dettes
+        run: flutter test test/ledger_test.dart
+
+      - name: Lire la version
+        run: |
+          V=$(grep '^version:' pubspec.yaml | sed 's/version: *//' | tr -d '\r')
+          echo "VERSION=${V%%+*}" >> "$GITHUB_ENV"
+          echo "BUILD=${V##*+}" >> "$GITHUB_ENV"
+
+      - name: Compiler l'APK
+        run: |
+          flutter build apk --release \
+            --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
+            --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }} \
+            --dart-define=UPDATE_URL=https://github.com/${{ github.repository }}/releases/latest/download/version.json \
+            --dart-define=BUILD_YEAR=$(date +%Y)
+
+      - name: Préparer la publication
+        env:
+          NOTES: ${{ inputs.notes }}
+          MANDATORY: ${{ inputs.obligatoire }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk flotte.apk
+          MIN=1
+          if [ "$MANDATORY" = "true" ]; then MIN=$BUILD; fi
+          python3 - <<EOF
+          import json, os
+          json.dump({
+            "version": os.environ["VERSION"],
+            "build": int(os.environ["BUILD"]),
+            "min_build": int("$MIN"),
+            "apk_url": "https://github.com/${{ github.repository }}/releases/latest/download/flotte.apk",
+            "notes": os.environ.get("NOTES") or "Améliorations et corrections.",
+          }, open("version.json", "w"), ensure_ascii=False, indent=2)
+          EOF
+          cat version.json
+
+      - name: Clé à sauvegarder (première fois)
+        if: env.NEW_KEY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: CLE-A-SAUVEGARDER
+          path: keystore-base64.txt
+          retention-days: 1
+
+      - name: Publier la version
+        if: env.PUBLISH == '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}-b${{ env.BUILD }}
+          name: Flotte ${{ env.VERSION }}
+          body: ${{ inputs.notes || 'Améliorations et corrections.' }}
+          make_latest: true
+          files: |
+            flotte.apk
+            version.json
