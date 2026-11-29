@@ -20,10 +20,48 @@ class PapersScreen extends StatelessWidget {
         builder: (context, data, reload) {
           final (m, docs) = data;
           final fc = context.fc;
-          Future<void> openDoc([Map<String, dynamic>? d]) async {
-            final ok = await Navigator.push<bool>(
-                context, MaterialPageRoute(builder: (_) => DocumentForm(member: m, by: viewer, doc: d)));
+          final contracts = docs.where((d) => d['category'] == 'contrat').toList();
+          final others = docs.where((d) => d['category'] != 'contrat').toList();
+          final canEditContract = viewer.isManager && !_isMe;
+          Future<void> openDoc([Map<String, dynamic>? d, String category = 'autre']) async {
+            final cat = (d?['category'] as String?) ?? category;
+            if (cat == 'contrat' && !canEditContract) {
+              final photos = d == null ? <PhotoRef>[] : photosOf(d);
+              if (photos.isNotEmpty) {
+                await Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => PhotoViewer(photos: photos, title: d!['name'] as String)));
+              }
+              return;
+            }
+            final ok = await Navigator.push<bool>(context,
+                MaterialPageRoute(builder: (_) => DocumentForm(member: m, by: viewer, doc: d, category: cat)));
             if (ok == true) reload();
+          }
+
+          Widget docTile(Map<String, dynamic> d) {
+            final photos = photosOf(d);
+            final contract = d['category'] == 'contrat';
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Tile(
+                onTap: () => openDoc(d),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Row(children: [
+                    Icon(contract ? Icons.handshake_outlined : Icons.description_outlined, color: fc.gold),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(d['name'] as String, style: const TextStyle(fontWeight: FontWeight.w600)),
+                        if (d['number'] != null) Text('N° ${d['number']}', style: TextStyle(color: fc.gold)),
+                      ]),
+                    ),
+                    Icon(contract && !canEditContract ? Icons.visibility_outlined : Icons.edit_outlined,
+                        color: fc.muted, size: 18),
+                  ]),
+                  if (photos.isNotEmpty) ...[const SizedBox(height: 8), PhotosView(photos, size: 56)],
+                ]),
+              ),
+            );
           }
 
           Widget idCard(String title, String? number, String? path, IconData icon) => Padding(
@@ -67,41 +105,31 @@ class PapersScreen extends StatelessWidget {
                   },
                 ),
             ],
-            SectionTitle('Autres documents (${docs.length})',
+            if (m.isDriver) ...[
+              SectionTitle('Contrat (${contracts.length})',
+                  trailing: canEditContract
+                      ? TextButton.icon(
+                          icon: const Icon(Icons.add, size: 18),
+                          label: const Text('Déposer'),
+                          onPressed: () => openDoc(null, 'contrat'),
+                        )
+                      : null),
+              if (contracts.isEmpty) const Muted('Aucun contrat déposé pour l\'instant.'),
+              ...contracts.map(docTile),
+            ],
+            SectionTitle('Autres documents (${others.length})',
                 trailing: TextButton.icon(
                   icon: const Icon(Icons.add, size: 18),
                   label: const Text('Ajouter'),
                   onPressed: () => openDoc(),
                 )),
-            if (docs.isEmpty)
+            if (others.isEmpty)
               const EmptyState(
                 icon: Icons.folder_open_outlined,
                 title: 'Aucun autre document',
                 body: 'Assurance, attestation, carte de transport… Ajoutez-en autant qu\'il faut.',
               ),
-            ...docs.map((d) {
-              final photos = photosOf(d);
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Tile(
-                  onTap: () => openDoc(d),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Row(children: [
-                      Icon(Icons.description_outlined, color: fc.gold),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Text(d['name'] as String, style: const TextStyle(fontWeight: FontWeight.w600)),
-                          if (d['number'] != null) Text('N° ${d['number']}', style: TextStyle(color: fc.gold)),
-                        ]),
-                      ),
-                      Icon(Icons.edit_outlined, color: fc.muted, size: 18),
-                    ]),
-                    if (photos.isNotEmpty) ...[const SizedBox(height: 8), PhotosView(photos, size: 56)],
-                  ]),
-                ),
-              );
-            }),
+            ...others.map(docTile),
             const AppFooter(),
           ]);
         },
@@ -112,7 +140,8 @@ class PapersScreen extends StatelessWidget {
 class DocumentForm extends StatefulWidget {
   final Profile member, by;
   final Map<String, dynamic>? doc;
-  const DocumentForm({super.key, required this.member, required this.by, this.doc});
+  final String category;
+  const DocumentForm({super.key, required this.member, required this.by, this.doc, this.category = 'autre'});
   @override
   State<DocumentForm> createState() => _DocumentFormState();
 }
@@ -140,6 +169,7 @@ class _DocumentFormState extends State<DocumentForm> {
         name: _name.text.trim(),
         number: _number.text.trim().isEmpty ? null : _number.text.trim(),
         photos: [..._kept, ...added],
+        category: widget.category,
       );
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
@@ -173,7 +203,7 @@ class _DocumentFormState extends State<DocumentForm> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
-          title: Text(widget.doc == null ? 'Nouveau document' : 'Document'),
+          title: Text(widget.category == 'contrat' ? 'Contrat' : (widget.doc == null ? 'Nouveau document' : 'Document')),
           actions: [
             if (widget.doc != null)
               IconButton(tooltip: 'Supprimer', icon: const Icon(Icons.delete_outline), onPressed: _delete),

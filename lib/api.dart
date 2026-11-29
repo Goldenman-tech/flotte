@@ -188,6 +188,29 @@ class Api {
   static Future<void> decide(String table, String id, String? decision, {String? reason}) =>
       sb.rpc('decide', params: {'p_table': table, 'p_id': id, 'p_decision': decision, 'p_reason': reason});
 
+  /// Correction d'un versement ou d'une dépense (propriétaire ; super admin si autorisé).
+  static Future<void> editMoney(String table, String id,
+          {required int amount, required DateTime date, String? note, String? category}) =>
+      sb.rpc('edit_money', params: {
+        'p_table': table,
+        'p_id': id,
+        'p_amount': amount,
+        'p_date': sqlDate(date),
+        'p_note': note,
+        'p_category': category,
+      });
+
+  static Future<bool> saCanEditPast(String ownerId) async {
+    final r = await sb.from('fleet_settings').select('sa_can_edit_past').eq('owner_id', ownerId).maybeSingle();
+    return (r?['sa_can_edit_past'] as bool?) ?? true;
+  }
+
+  static Future<void> setSaCanEditPast(String ownerId, bool value) => sb.from('fleet_settings').upsert({
+        'owner_id': ownerId,
+        'sa_can_edit_past': value,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+
   /// Dettes et versement du jour d'un chauffeur.
   static Future<LedgerResult> ledgerFor(Profile driver) async {
     final rows = await sb
@@ -306,10 +329,12 @@ class Api {
     required String name,
     String? number,
     required List<PhotoRef> photos,
+    String category = 'autre',
   }) {
     final data = {
       'owner_id': member.ownerId,
       'member_id': member.id,
+      'category': category,
       'name': name,
       'number': number,
       'photos': photos.map((p) => p.toJson()).toList(),
@@ -321,6 +346,44 @@ class Api {
   }
 
   static Future<void> deleteDocument(String id) => sb.from('member_documents').delete().eq('id', id);
+
+  // ---------------- Discussions, chat, pastilles ----------------
+
+  /// kind : 'expense', 'report', 'member' (avec [ref]) ou 'chat' (avec [other]).
+  static Future<List<Map<String, dynamic>>> messages(String kind, {String? ref, String? other}) async {
+    final r = await sb.rpc('get_messages', params: {'p_kind': kind, 'p_ref': ref, 'p_other': other});
+    return (r as List).cast<Map<String, dynamic>>();
+  }
+
+  static Future<void> sendMessage(String kind,
+          {String? ref, String? other, required String body, List<PhotoRef> photos = const []}) =>
+      sb.rpc('send_message', params: {
+        'p_kind': kind,
+        'p_ref': ref,
+        'p_other': other,
+        'p_body': body,
+        'p_photos': photos.map((p) => p.toJson()).toList(),
+      });
+
+  static Future<void> markSeen(List<String> keys) async {
+    if (keys.isEmpty) return;
+    await sb.rpc('mark_seen', params: {'p_keys': keys});
+  }
+
+  static Future<Map<String, int>> badges() async {
+    final r = await sb.rpc('my_badges');
+    final m = (r as Map).cast<String, dynamic>();
+    return m.map((k, v) => MapEntry(k, (v as num).toInt()));
+  }
+
+  /// Discussions de ce type qui ont des messages non lus : id -> nombre.
+  static Future<Map<String, int>> unreadThreads(String kind) async {
+    final r = await sb.rpc('unread_threads', params: {'p_kind': kind}) as List;
+    return {for (final x in r) x['ref_id'] as String: (x['n'] as num).toInt()};
+  }
+
+  static Future<List<Map<String, dynamic>>> chatContacts() async =>
+      ((await sb.rpc('chat_contacts')) as List).cast<Map<String, dynamic>>();
 
   // ---------------- Photos ----------------
 

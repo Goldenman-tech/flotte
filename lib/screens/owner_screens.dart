@@ -7,6 +7,7 @@ import '../models.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'driver_screens.dart';
+import 'extra_screens.dart';
 import 'manager_screens.dart';
 
 // =====================================================================
@@ -437,6 +438,15 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
               ]),
             ),
             const SizedBox(height: 12),
+            if (me.isTop) ...[
+              OutlinedButton.icon(
+                icon: const Icon(Icons.folder_copy_outlined),
+                label: const Text('Papiers du véhicule (carte grise, vignette…)'),
+                onPressed: () => Navigator.push(
+                    context, MaterialPageRoute(builder: (_) => VehiclePapersScreen(me: me, vehicle: v))),
+              ),
+              const SizedBox(height: 12),
+            ],
             SegmentedButton<String>(
               segments: const [
                 ButtonSegment(value: 'tout', label: Text('Tout')),
@@ -529,7 +539,8 @@ class _KindChip extends StatelessWidget {
 class CostForm extends StatefulWidget {
   final Profile me;
   final String vehicleId;
-  const CostForm({super.key, required this.me, required this.vehicleId});
+  final DateTime? initialDate;
+  const CostForm({super.key, required this.me, required this.vehicleId, this.initialDate});
   @override
   State<CostForm> createState() => _CostFormState();
 }
@@ -541,7 +552,7 @@ class _CostFormState extends State<CostForm> {
   String _cat = '';
   String _kind = 'depart';
   bool _kindTouched = false;
-  DateTime _date = DateTime.now();
+  late DateTime _date = widget.initialDate ?? DateTime.now();
   List<PickedPhoto> _photos = [];
   bool _busy = false;
 

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../api.dart';
+import '../badges.dart';
 import '../format.dart';
 import '../ledger.dart';
 import '../models.dart';
@@ -13,6 +14,7 @@ import '../widgets.dart';
 import 'driver_screens.dart';
 import 'papers_screen.dart';
 import 'profile_setup.dart';
+import 'thread_screen.dart';
 
 // =====================================================================
 // Validation à trois niveaux : versements, dépenses ; signalements
@@ -49,12 +51,30 @@ class ValidationScreen extends StatelessWidget {
   }
 }
 
+// ignore: must_be_immutable
 class _DecisionList extends StatelessWidget {
   final Profile me;
   final String table;
-  const _DecisionList({required this.me, required this.table});
+  _DecisionList({required this.me, required this.table});
+  Map<String, int> _unread = {};
 
   bool get _isPay => table == 'payments';
+
+  Widget _tile(BuildContext context, Map<String, dynamic> r, Map<String, String> names, Future<void> Function() reload) =>
+      DecisionTile(
+        me: me,
+        table: table,
+        row: r,
+        names: names,
+        onChanged: reload,
+        unread: _unread[r['id']] ?? 0,
+        onDiscuss: _isPay
+            ? null
+            : () async {
+                await openExpenseThread(context, me, r, names);
+                reload();
+              },
+      );
 
   @override
   Widget build(BuildContext context) =>
@@ -63,6 +83,8 @@ class _DecisionList extends StatelessWidget {
           final since = DateTime.now().subtract(const Duration(days: 14));
           final all = _isPay ? await Api.payments(from: since) : await Api.expenses(from: since);
           final names = await Api.names();
+          _unread = _isPay ? {} : await Api.unreadThreads('expense');
+          Badges.instance.seen([for (final r in all) '${_isPay ? 'payment' : 'expense-item'}:${r['id']}']);
           return (
             all.where((r) => r['status'] == 'pending').toList(),
             all.where((r) => r['status'] != 'pending').toList(),
@@ -81,12 +103,12 @@ class _DecisionList extends StatelessWidget {
               ),
             ...pending.map((r) => Padding(
                   padding: const EdgeInsets.only(bottom: 10),
-                  child: DecisionTile(me: me, table: table, row: r, names: names, onChanged: reload),
+                  child: _tile(context, r, names, reload),
                 )),
             if (done.isNotEmpty) const SectionTitle('Déjà décidés (14 derniers jours)'),
             ...done.map((r) => Padding(
                   padding: const EdgeInsets.only(bottom: 10),
-                  child: DecisionTile(me: me, table: table, row: r, names: names, onChanged: reload),
+                  child: _tile(context, r, names, reload),
                 )),
           ]);
         },
@@ -100,6 +122,8 @@ class DecisionTile extends StatelessWidget {
   final Map<String, dynamic> row;
   final Map<String, String> names;
   final VoidCallback onChanged;
+  final VoidCallback? onDiscuss;
+  final int unread;
   const DecisionTile({
     super.key,
     required this.me,
@@ -107,6 +131,8 @@ class DecisionTile extends StatelessWidget {
     required this.row,
     required this.names,
     required this.onChanged,
+    this.onDiscuss,
+    this.unread = 0,
   });
 
   bool get _isPay => table == 'payments';
@@ -130,6 +156,47 @@ class DecisionTile extends StatelessWidget {
     }
     try {
       await Api.decide(table, row['id'] as String, decision, reason: (reason ?? '').isEmpty ? null : reason);
+      onChanged();
+    } catch (e) {
+      if (context.mounted) showError(context, e);
+    }
+  }
+
+  /// Corriger montant, date, commentaire (le journal garde l'ancienne valeur).
+  Future<void> _edit(BuildContext context) async {
+    final amount = TextEditingController(text: '${asInt(row['amount'])}');
+    final note = TextEditingController(text: row['note'] as String? ?? '');
+    var date = parseDate((_isPay ? row['pay_date'] : row['exp_date']) as String);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('Corriger'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            AmountField(controller: amount),
+            const SizedBox(height: 10),
+            DateField(value: date, onChanged: (d) => setLocal(() => date = d)),
+            const SizedBox(height: 10),
+            TextField(controller: note, decoration: const InputDecoration(labelText: 'Commentaire')),
+            const SizedBox(height: 8),
+            const Muted('L\'ancienne valeur reste visible dans le journal.'),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annuler')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Enregistrer')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    final a = int.tryParse(amount.text) ?? 0;
+    if (a <= 0) {
+      if (context.mounted) showError(context, 'Montant invalide');
+      return;
+    }
+    try {
+      await Api.editMoney(table, row['id'] as String,
+          amount: a, date: date, note: note.text.trim().isEmpty ? null : note.text.trim());
       onChanged();
     } catch (e) {
       if (context.mounted) showError(context, e);
@@ -171,7 +238,22 @@ class DecisionTile extends StatelessWidget {
             child: Text('Motif : ${row['reject_reason']}', style: TextStyle(color: fc.debt, fontSize: 12)),
           ),
         const SizedBox(height: 4),
+        if (onDiscuss != null)
+          TextButton.icon(
+            onPressed: onDiscuss,
+            icon: Icon(unread > 0 ? Icons.chat_bubble : Icons.chat_bubble_outline, size: 18),
+            label: Row(mainAxisSize: MainAxisSize.min, children: [
+              const Text('Discuter / commenter'),
+              if (unread > 0) ...[const SizedBox(width: 6), CountDot(unread)],
+            ]),
+          ),
         Row(children: [
+          if (me.isTop)
+            IconButton(
+              tooltip: 'Corriger le montant ou la date',
+              icon: Icon(Icons.edit_outlined, size: 20, color: context.fc.muted),
+              onPressed: () => _edit(context),
+            ),
           if (mine.value != null)
             TextButton(onPressed: () => _decide(context, null), child: const Text('Annuler ma décision')),
           const Spacer(),
@@ -227,9 +309,10 @@ class _OpenReports extends StatelessWidget {
   final Profile me;
   const _OpenReports({required this.me});
   @override
-  Widget build(BuildContext context) => AsyncList<List<Map<String, dynamic>>>(
-        load: () => Api.reports(),
-        builder: (context, rows, reload) {
+  Widget build(BuildContext context) => AsyncList<(List<Map<String, dynamic>>, Map<String, int>)>(
+        load: () async => (await Api.reports(), await Api.unreadThreads('report')),
+        builder: (context, data, reload) {
+          final (rows, unread) = data;
           if (rows.isEmpty) {
             return ListView(children: const [
               EmptyState(icon: Icons.forum_outlined, title: 'Aucun signalement', body: 'Incidents et doléances arriveront ici.'),
@@ -249,7 +332,16 @@ class _OpenReports extends StatelessWidget {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: ReportTile(
                     r,
-                    action: Wrap(alignment: WrapAlignment.end, spacing: 4, children: [
+                    action: Wrap(alignment: WrapAlignment.end, spacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                      if ((unread[r['id']] ?? 0) > 0) CountDot(unread[r['id']]!),
+                      TextButton.icon(
+                        icon: const Icon(Icons.chat_bubble_outline, size: 18),
+                        label: const Text('Répondre'),
+                        onPressed: () async {
+                          await openReportThread(context, me, r);
+                          reload();
+                        },
+                      ),
                       if (r['status'] != 'traite')
                         TextButton.icon(
                           icon: const Icon(Icons.check, size: 18),
@@ -738,6 +830,17 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
             onChanged: (v) => _do(() => Api.setManager(m.id, v), 'Responsable mis à jour'),
           ),
         ],
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.sticky_note_2_outlined),
+          label: const Text('Commentaires internes (responsables)'),
+          onPressed: () => open(ThreadScreen(
+            me: me,
+            kind: 'member',
+            ref: m.id,
+            title: 'Commentaires · ${m.fullName}',
+          )),
+        ),
         if (m.isDriver) ...[
           const SectionTitle('Informations personnelles'),
           IdentityCard(m),

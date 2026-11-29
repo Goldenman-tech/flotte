@@ -4,7 +4,7 @@ publish_to: 'none'
 
 # Format : version visible + numéro de build.
 # À CHAQUE nouvelle version, augmentez les deux (ex. 1.0.1+2).
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -23,6 +23,7 @@ dependencies:
   shared_preferences: ^2.3.2
   url_launcher: ^6.3.0
   device_info_plus: '>=10.1.0 <14.0.0'
+  pdf: ^3.11.0
 
 dev_dependencies:
   flutter_test:

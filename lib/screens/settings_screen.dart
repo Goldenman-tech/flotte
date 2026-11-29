@@ -53,6 +53,35 @@ class SettingsScreen extends StatelessWidget {
           ]),
         ),
       ),
+      if (me.isOwner) ...[
+        const SectionTitle('Droits du super administrateur'),
+        Tile(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: FetchOnce<bool>(
+            load: () => Api.saCanEditPast(me.ownerId),
+            builder: (context, initial) {
+              var value = initial;
+              return StatefulBuilder(
+                builder: (context, setLocal) => SwitchListTile(
+                  value: value,
+                  title: const Text('Corriger les versements et dépenses passés'),
+                  subtitle: Text('Toutes les corrections restent visibles dans le journal.',
+                      style: TextStyle(color: fc.muted, fontSize: 12)),
+                  onChanged: (v) async {
+                    setLocal(() => value = v);
+                    try {
+                      await Api.setSaCanEditPast(me.ownerId, v);
+                    } catch (e) {
+                      setLocal(() => value = !v);
+                      if (context.mounted) showError(context, e);
+                    }
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+      ],
       const SectionTitle('Compte'),
       if (me.isDriver) ...[
         OutlinedButton.icon(

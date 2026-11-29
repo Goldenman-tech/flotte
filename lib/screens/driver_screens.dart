@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../badges.dart';
 import '../format.dart';
 import '../ledger.dart';
 import '../models.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'manager_screens.dart';
+import 'thread_screen.dart';
 
 /// Écran « Aujourd'hui » : versement du jour, dettes, total, actions.
 /// [viewer] peut être le chauffeur lui-même, un admin ou le propriétaire.
@@ -87,18 +90,34 @@ class TodayScreen extends StatelessWidget {
               ActionTile(
                 icon: Icons.local_gas_station_outlined,
                 label: 'Dépense',
-                onTap: () => open(ExpenseForm(driver: driver, by: viewer)),
+                badgeKey: driver.id == viewer.id ? 'd_depense' : null,
+                onTap: () => open(Scaffold(
+                  appBar: AppBar(title: const Text('Dépenses')),
+                  body: MyExpensesScreen(driver: driver, viewer: viewer),
+                )),
               ),
               ActionTile(
                 icon: Icons.report_gmailerrorred_outlined,
                 label: 'Incident',
                 color: fc.debt,
-                onTap: () => open(ReportForm(author: viewer, kind: 'incident')),
+                badgeKey: driver.id == viewer.id ? 'd_incident' : null,
+                onTap: () => open(driver.id == viewer.id
+                    ? Scaffold(
+                        appBar: AppBar(title: const Text('Incidents')),
+                        body: MyReportsScreen(me: viewer, kinds: const {'incident'}),
+                      )
+                    : ReportForm(author: viewer, kind: 'incident')),
               ),
               ActionTile(
                 icon: Icons.forum_outlined,
                 label: 'Doléance',
-                onTap: () => open(ReportForm(author: viewer, kind: 'doleance')),
+                badgeKey: driver.id == viewer.id ? 'd_doleance' : null,
+                onTap: () => open(driver.id == viewer.id
+                    ? Scaffold(
+                        appBar: AppBar(title: const Text('Doléances et suggestions')),
+                        body: MyReportsScreen(me: viewer, kinds: const {'doleance', 'suggestion', 'commentaire'}),
+                      )
+                    : ReportForm(author: viewer, kind: 'doleance')),
               ),
             ],
           ),
@@ -242,7 +261,8 @@ class LedgerScreen extends StatelessWidget {
 class PaymentForm extends StatefulWidget {
   final Profile driver, by;
   final int suggested;
-  const PaymentForm({super.key, required this.driver, required this.by, this.suggested = 0});
+  final DateTime? initialDate;
+  const PaymentForm({super.key, required this.driver, required this.by, this.suggested = 0, this.initialDate});
   @override
   State<PaymentForm> createState() => _PaymentFormState();
 }
@@ -253,7 +273,7 @@ class _PaymentFormState extends State<PaymentForm> {
   final _note = TextEditingController();
   final _form = GlobalKey<FormState>();
   String _method = 'especes';
-  DateTime _date = DateTime.now();
+  late DateTime _date = widget.initialDate ?? DateTime.now();
   List<PickedPhoto> _photos = [];
   bool _busy = false;
 
@@ -535,32 +555,230 @@ class _ReportFormState extends State<ReportForm> {
       );
 }
 
-/// Onglet « Signaler » du chauffeur : ses messages et leur suivi.
+/// Dépenses d'un chauffeur, chacune avec sa discussion.
+class MyExpensesScreen extends StatelessWidget {
+  final Profile driver, viewer;
+  const MyExpensesScreen({super.key, required this.driver, required this.viewer});
+  @override
+  Widget build(BuildContext context) =>
+      AsyncList<(List<Map<String, dynamic>>, Map<String, int>, Map<String, String>)>(
+        load: () async => (
+          await Api.expenses(driverId: driver.id),
+          await Api.unreadThreads('expense'),
+          await Api.names(),
+        ),
+        builder: (context, data, reload) {
+          final (rows, unread, names) = data;
+          return ListView(padding: const EdgeInsets.all(16), children: [
+            FilledButton.icon(
+              icon: const Icon(Icons.add),
+              label: const Text('Nouvelle dépense'),
+              onPressed: () async {
+                final ok = await Navigator.push<bool>(
+                    context, MaterialPageRoute(builder: (_) => ExpenseForm(driver: driver, by: viewer)));
+                if (ok == true) reload();
+              },
+            ),
+            const SectionTitle('Dépenses'),
+            if (rows.isEmpty)
+              const EmptyState(icon: Icons.receipt_long_outlined, title: 'Aucune dépense pour l\'instant'),
+            ...rows.map((r) {
+              final n = unread[r['id']] ?? 0;
+              final photos = photosOf(r);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Tile(
+                  borderColor: n > 0 ? context.fc.gold : null,
+                  onTap: () async {
+                    await openExpenseThread(context, viewer, r, names);
+                    reload();
+                  },
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Row(children: [
+                      Expanded(child: Text(r['category'] as String, style: const TextStyle(fontWeight: FontWeight.w600))),
+                      Text(money(asInt(r['amount'])), style: const TextStyle(fontWeight: FontWeight.w700)),
+                    ]),
+                    Muted(dateShort(parseDate(r['exp_date'] as String))),
+                    if (r['note'] != null) Text(r['note'] as String, style: const TextStyle(fontSize: 13)),
+                    const SizedBox(height: 4),
+                    Row(children: [
+                      StatusChip(r['status'] as String),
+                      const Spacer(),
+                      if (n > 0) ...[
+                        Icon(Icons.chat_bubble, size: 14, color: context.fc.gold),
+                        const SizedBox(width: 4),
+                        CountDot(n),
+                      ] else
+                        Muted('Discuter', size: 11),
+                    ]),
+                    if (photos.isNotEmpty) ...[const SizedBox(height: 6), PhotosView(photos, size: 48)],
+                  ]),
+                ),
+              );
+            }),
+          ]);
+        },
+      );
+}
+
+/// Signalements de la personne (incidents, doléances, suggestions…), chacun avec sa discussion.
 class MyReportsScreen extends StatelessWidget {
   final Profile me;
-  const MyReportsScreen({super.key, required this.me});
+  final Set<String>? kinds;
+  const MyReportsScreen({super.key, required this.me, this.kinds});
   @override
-  Widget build(BuildContext context) => AsyncList<List<Map<String, dynamic>>>(
-        load: () => Api.reports(authorId: me.id),
-        builder: (context, rows, reload) => ListView(padding: const EdgeInsets.all(16), children: [
-          FilledButton.icon(
-            icon: const Icon(Icons.add),
-            label: const Text('Nouveau signalement'),
-            onPressed: () async {
-              final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => ReportForm(author: me)));
-              if (ok == true) reload();
-            },
-          ),
-          const SectionTitle('Mes messages'),
-          if (rows.isEmpty)
-            const EmptyState(
-              icon: Icons.forum_outlined,
-              title: 'Rien à signaler',
-              body: 'Incidents, doléances et suggestions apparaîtront ici.',
+  Widget build(BuildContext context) => AsyncList<(List<Map<String, dynamic>>, Map<String, int>)>(
+        load: () async => (await Api.reports(authorId: me.id), await Api.unreadThreads('report')),
+        builder: (context, data, reload) {
+          final (all, unread) = data;
+          final rows = kinds == null ? all : all.where((r) => kinds!.contains(r['kind'])).toList();
+          final defaultKind = kinds == null ? 'incident' : kinds!.first;
+          return ListView(padding: const EdgeInsets.all(16), children: [
+            FilledButton.icon(
+              icon: const Icon(Icons.add),
+              label: Text(kinds?.length == 1 ? 'Nouvel ${reportKinds[defaultKind]!.toLowerCase()}' : 'Nouveau signalement'),
+              onPressed: () async {
+                final ok = await Navigator.push<bool>(
+                    context, MaterialPageRoute(builder: (_) => ReportForm(author: me, kind: defaultKind)));
+                if (ok == true) reload();
+              },
             ),
-          ...rows.map((r) => Padding(padding: const EdgeInsets.only(bottom: 8), child: ReportTile(r))),
-        ]),
+            const SectionTitle('Mes messages'),
+            if (rows.isEmpty)
+              const EmptyState(
+                icon: Icons.forum_outlined,
+                title: 'Rien à signaler',
+                body: 'Incidents, doléances et suggestions apparaîtront ici, avec les réponses.',
+              ),
+            ...rows.map((r) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: InkWell(
+                    onTap: () async {
+                      await openReportThread(context, me, r);
+                      reload();
+                    },
+                    child: ReportTile(
+                      r,
+                      action: Row(children: [
+                        const Spacer(),
+                        if ((unread[r['id']] ?? 0) > 0) ...[
+                          Icon(Icons.chat_bubble, size: 14, color: context.fc.gold),
+                          const SizedBox(width: 4),
+                          CountDot(unread[r['id']]!),
+                        ] else
+                          const Muted('Toucher pour discuter', size: 11),
+                      ]),
+                    ),
+                  ),
+                )),
+          ]);
+        },
       );
+}
+
+/// Ouvre la discussion d'une dépense (détail + décisions en haut).
+Future<void> openExpenseThread(
+    BuildContext context, Profile me, Map<String, dynamic> row, Map<String, String> names) {
+  Badges.instance.seen(['expense-item:${row['id']}']);
+  return Navigator.push(
+    context,
+    MaterialPageRoute(
+      builder: (_) => ThreadScreen(
+        me: me,
+        kind: 'expense',
+        ref: row['id'] as String,
+        title: 'Dépense · ${row['category']}',
+        header: (context, reload) => _ExpenseHeader(me: me, id: row['id'] as String, names: names, onChanged: reload),
+      ),
+    ),
+  );
+}
+
+class _ExpenseHeader extends StatelessWidget {
+  final Profile me;
+  final String id;
+  final Map<String, String> names;
+  final VoidCallback onChanged;
+  const _ExpenseHeader({required this.me, required this.id, required this.names, required this.onChanged});
+  @override
+  Widget build(BuildContext context) => FetchOnce<Map<String, dynamic>>(
+        load: () => sb.from('expenses').select('*, driver:profiles!expenses_driver_id_fkey(full_name, login_id)').eq('id', id).single(),
+        builder: (context, r) {
+          if (me.isManager) {
+            return DecisionTile(me: me, table: 'expenses', row: r, names: names, onChanged: onChanged);
+          }
+          return Tile(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text(r['category'] as String, style: const TextStyle(fontWeight: FontWeight.w600))),
+                Text(fcfa(asInt(r['amount'])), style: TextStyle(color: context.fc.gold, fontWeight: FontWeight.w700)),
+              ]),
+              Muted(dateLong(parseDate(r['exp_date'] as String))),
+              if (r['note'] != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(r['note'] as String)),
+              const SizedBox(height: 6),
+              PhotosView(photosOf(r), size: 64),
+              const SizedBox(height: 6),
+              StatusChip(r['status'] as String),
+              if (r['status'] == 'rejected' && r['reject_reason'] != null)
+                Text('Motif : ${r['reject_reason']}', style: TextStyle(color: context.fc.debt, fontSize: 12)),
+            ]),
+          );
+        },
+      );
+}
+
+/// Ouvre la discussion d'un signalement (détail + état en haut).
+Future<void> openReportThread(BuildContext context, Profile me, Map<String, dynamic> row) {
+  Badges.instance.seen(['report-item:${row['id']}']);
+  return Navigator.push(
+    context,
+    MaterialPageRoute(
+      builder: (_) => ThreadScreen(
+        me: me,
+        kind: 'report',
+        ref: row['id'] as String,
+        title: reportKinds[row['kind']] ?? 'Signalement',
+        header: (context, reload) => FetchOnce<Map<String, dynamic>>(
+          load: () => sb
+              .from('reports')
+              .select('*, author:profiles!reports_author_id_fkey(full_name, login_id)')
+              .eq('id', row['id'] as String)
+              .single(),
+          builder: (context, r) {
+            Future<void> set(String status) async {
+              try {
+                await Api.setReportStatus(r['id'] as String, status);
+                reload();
+              } catch (e) {
+                if (context.mounted) showError(context, e);
+              }
+            }
+
+            return ReportTile(
+              r,
+              action: me.isTop && r['author_id'] != me.id
+                  ? Wrap(alignment: WrapAlignment.end, spacing: 4, children: [
+                      if (r['status'] != 'traite')
+                        TextButton.icon(
+                          icon: const Icon(Icons.check, size: 18),
+                          label: const Text('Traité'),
+                          onPressed: () => set('traite'),
+                        ),
+                      if (r['status'] != 'ouvert')
+                        TextButton(onPressed: () => set('ouvert'), child: const Text('Laisser ouvert')),
+                      if (r['status'] != 'rejete')
+                        TextButton(
+                          onPressed: () => set('rejete'),
+                          child: Text('Rejeter', style: TextStyle(color: context.fc.debt)),
+                        ),
+                    ])
+                  : null,
+            );
+          },
+        ),
+      ),
+    ),
+  );
 }
 
 class ReportTile extends StatelessWidget {

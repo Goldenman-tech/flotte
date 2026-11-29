@@ -4,6 +4,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import 'api.dart';
+import 'badges.dart';
 import 'config.dart';
 import 'format.dart';
 import 'models.dart';
@@ -90,7 +91,8 @@ class ActionTile extends StatelessWidget {
   final String label;
   final VoidCallback onTap;
   final Color? color;
-  const ActionTile({super.key, required this.icon, required this.label, required this.onTap, this.color});
+  final String? badgeKey;
+  const ActionTile({super.key, required this.icon, required this.label, required this.onTap, this.color, this.badgeKey});
   @override
   Widget build(BuildContext context) {
     final c = color ?? context.fc.gold;
@@ -99,7 +101,7 @@ class ActionTile extends StatelessWidget {
       borderColor: color?.withValues(alpha: 0.5),
       padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 8),
       child: Column(children: [
-        Icon(icon, color: c, size: 30),
+        BadgeIcon(icon, badgeKey: badgeKey, color: c, size: 30),
         const SizedBox(height: 8),
         Text(label, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w500)),
       ]),
@@ -574,5 +576,27 @@ class AsyncListState<T> extends State<AsyncList<T>> {
             return widget.builder(context, s.data as T, reload);
           },
         ),
+      );
+}
+
+/// Charge une donnée une seule fois (rechargée quand le widget est recréé).
+class FetchOnce<T> extends StatefulWidget {
+  final Future<T> Function() load;
+  final Widget Function(BuildContext context, T data) builder;
+  const FetchOnce({super.key, required this.load, required this.builder});
+  @override
+  State<FetchOnce<T>> createState() => _FetchOnceState<T>();
+}
+
+class _FetchOnceState<T> extends State<FetchOnce<T>> {
+  late final Future<T> _future = widget.load();
+  @override
+  Widget build(BuildContext context) => FutureBuilder<T>(
+        future: _future,
+        builder: (context, s) {
+          if (s.hasError) return Padding(padding: const EdgeInsets.all(12), child: Text(errorText(s.error!)));
+          if (!s.hasData) return const Padding(padding: EdgeInsets.all(16), child: LinearProgressIndicator());
+          return widget.builder(context, s.data as T);
+        },
       );
 }
