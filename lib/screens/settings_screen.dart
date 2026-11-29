@@ -54,7 +54,7 @@ class SettingsScreen extends StatelessWidget {
         ),
       ),
       const SectionTitle('Compte'),
-      if (!me.isOwner) ...[
+      if (me.isDriver) ...[
         OutlinedButton.icon(
           icon: const Icon(Icons.badge_outlined),
           label: const Text('Mes informations et nom d\'utilisateur'),

@@ -11,129 +11,216 @@ import '../models.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'driver_screens.dart';
+import 'papers_screen.dart';
 import 'profile_setup.dart';
 
 // =====================================================================
-// Validation : versements, dépenses, signalements
+// Validation à trois niveaux : versements, dépenses ; signalements
 // =====================================================================
 
 class ValidationScreen extends StatelessWidget {
   final Profile me;
   const ValidationScreen({super.key, required this.me});
   @override
-  Widget build(BuildContext context) => DefaultTabController(
-        length: 3,
-        child: Column(children: [
-          TabBar(
-            labelColor: context.fc.gold,
-            indicatorColor: context.fc.gold,
-            unselectedLabelColor: context.fc.muted,
-            tabs: const [Tab(text: 'Versements'), Tab(text: 'Dépenses'), Tab(text: 'Signalements')],
-          ),
-          Expanded(
-            child: TabBarView(children: [
-              _PendingList(me: me, table: 'payments'),
-              _PendingList(me: me, table: 'expenses'),
-              _OpenReports(me: me),
-            ]),
-          ),
-        ]),
-      );
+  Widget build(BuildContext context) {
+    final tabs = [
+      const Tab(text: 'Versements'),
+      const Tab(text: 'Dépenses'),
+      if (me.isTop) const Tab(text: 'Signalements'),
+    ];
+    return DefaultTabController(
+      length: tabs.length,
+      child: Column(children: [
+        TabBar(
+          labelColor: context.fc.gold,
+          indicatorColor: context.fc.gold,
+          unselectedLabelColor: context.fc.muted,
+          tabs: tabs,
+        ),
+        Expanded(
+          child: TabBarView(children: [
+            _DecisionList(me: me, table: 'payments'),
+            _DecisionList(me: me, table: 'expenses'),
+            if (me.isTop) _OpenReports(me: me),
+          ]),
+        ),
+      ]),
+    );
+  }
 }
 
-class _PendingList extends StatelessWidget {
+class _DecisionList extends StatelessWidget {
   final Profile me;
   final String table;
-  const _PendingList({required this.me, required this.table});
+  const _DecisionList({required this.me, required this.table});
 
   bool get _isPay => table == 'payments';
 
-  Future<void> _reject(BuildContext context, Map<String, dynamic> r, Future<void> Function() reload) async {
-    final c = TextEditingController();
-    final reason = await showDialog<String>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Rejeter'),
-        content: TextField(controller: c, decoration: const InputDecoration(labelText: 'Motif (visible par le chauffeur)')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Annuler')),
-          TextButton(onPressed: () => Navigator.pop(context, c.text.trim()), child: const Text('Rejeter')),
-        ],
-      ),
-    );
-    if (reason == null) return;
+  @override
+  Widget build(BuildContext context) =>
+      AsyncList<(List<Map<String, dynamic>>, List<Map<String, dynamic>>, Map<String, String>)>(
+        load: () async {
+          final since = DateTime.now().subtract(const Duration(days: 14));
+          final all = _isPay ? await Api.payments(from: since) : await Api.expenses(from: since);
+          final names = await Api.names();
+          return (
+            all.where((r) => r['status'] == 'pending').toList(),
+            all.where((r) => r['status'] != 'pending').toList(),
+            names,
+          );
+        },
+        builder: (context, data, reload) {
+          final (pending, done, names) = data;
+          return ListView(padding: const EdgeInsets.all(16), children: [
+            SectionTitle('En attente (${pending.length})'),
+            if (pending.isEmpty)
+              EmptyState(
+                icon: Icons.task_alt,
+                title: 'Rien en attente',
+                body: _isPay ? 'Les nouveaux versements arriveront ici.' : 'Les nouvelles dépenses arriveront ici.',
+              ),
+            ...pending.map((r) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: DecisionTile(me: me, table: table, row: r, names: names, onChanged: reload),
+                )),
+            if (done.isNotEmpty) const SectionTitle('Déjà décidés (14 derniers jours)'),
+            ...done.map((r) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: DecisionTile(me: me, table: table, row: r, names: names, onChanged: reload),
+                )),
+          ]);
+        },
+      );
+}
+
+/// Un versement ou une dépense, avec les décisions des trois niveaux et les boutons.
+class DecisionTile extends StatelessWidget {
+  final Profile me;
+  final String table;
+  final Map<String, dynamic> row;
+  final Map<String, String> names;
+  final VoidCallback onChanged;
+  const DecisionTile({
+    super.key,
+    required this.me,
+    required this.table,
+    required this.row,
+    required this.names,
+    required this.onChanged,
+  });
+
+  bool get _isPay => table == 'payments';
+
+  Future<void> _decide(BuildContext context, String? decision) async {
+    String? reason;
+    if (decision == 'rejected') {
+      final c = TextEditingController();
+      reason = await showDialog<String>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('Invalider'),
+          content: TextField(controller: c, decoration: const InputDecoration(labelText: 'Motif (visible par le chauffeur)')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Annuler')),
+            TextButton(onPressed: () => Navigator.pop(context, c.text.trim()), child: const Text('Invalider')),
+          ],
+        ),
+      );
+      if (reason == null) return;
+    }
     try {
-      await Api.review(table, r['id'] as String, me, false, reason: reason.isEmpty ? null : reason);
-      reload();
+      await Api.decide(table, row['id'] as String, decision, reason: (reason ?? '').isEmpty ? null : reason);
+      onChanged();
     } catch (e) {
       if (context.mounted) showError(context, e);
     }
   }
 
   @override
-  Widget build(BuildContext context) => AsyncList<List<Map<String, dynamic>>>(
-        load: () => _isPay ? Api.payments(status: 'pending') : Api.expenses(status: 'pending'),
-        builder: (context, rows, reload) {
-          final fc = context.fc;
-          if (rows.isEmpty) {
-            return ListView(children: [
-              EmptyState(
-                icon: Icons.task_alt,
-                title: 'Rien à valider',
-                body: _isPay ? 'Les versements des chauffeurs arriveront ici.' : 'Les dépenses des chauffeurs arriveront ici.',
-              ),
-            ]);
-          }
-          return ListView(padding: const EdgeInsets.all(16), children: [
-            ...rows.map((r) {
-              final d = r['driver'] as Map?;
-              final date = parseDate((_isPay ? r['pay_date'] : r['exp_date']) as String);
-              final sub = _isPay
-                  ? '${paymentMethods[r['method']] ?? r['method']}${r['reference'] != null ? ' · réf. ${r['reference']}' : ''}'
-                  : r['category'] as String;
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Tile(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Row(children: [
-                      Expanded(
-                        child: Text(d?['full_name'] as String? ?? '?',
-                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
-                      ),
-                      Text(fcfa(asInt(r['amount'])),
-                          style: TextStyle(color: fc.gold, fontWeight: FontWeight.w700, fontSize: 16)),
-                    ]),
-                    Muted('${dateShort(date)} · ${timeOf(r['created_at'] as String)} · $sub'),
-                    if (r['note'] != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(r['note'] as String)),
-                    Row(children: [
-                      PhotoButton(r['photo_path'] as String?),
-                      if (r['photo_path'] == null) const Muted('Sans photo'),
-                      const Spacer(),
-                      TextButton(
-                        onPressed: () => _reject(context, r, reload),
-                        child: Text('Rejeter', style: TextStyle(color: fc.debt)),
-                      ),
-                      const SizedBox(width: 4),
-                      FilledButton(
-                        style: FilledButton.styleFrom(minimumSize: const Size(100, 40)),
-                        onPressed: () async {
-                          try {
-                            await Api.review(table, r['id'] as String, me, true);
-                            reload();
-                          } catch (e) {
-                            if (context.mounted) showError(context, e);
-                          }
-                        },
-                        child: const Text('Valider'),
-                      ),
-                    ]),
-                  ]),
-                ),
-              );
-            }),
-          ]);
-        },
-      );
+  Widget build(BuildContext context) {
+    final fc = context.fc;
+    final d = row['driver'] as Map?;
+    final date = parseDate((_isPay ? row['pay_date'] : row['exp_date']) as String);
+    final who = d?['full_name'] as String? ?? names[row['created_by']] ?? '—';
+    final sub = _isPay
+        ? '${paymentMethods[row['method']] ?? row['method']}${row['reference'] != null ? ' · réf. ${row['reference']}' : ''}'
+        : '${row['category']}${row['kind'] == 'depart' ? ' · investissement de départ' : ''}';
+    final decisions = decisionsOf(row);
+    final mine = decisions.firstWhere((x) => x.level == decisionLevel(me));
+    final status = row['status'] as String;
+    return Tile(
+      borderColor: status == 'pending' ? fc.gold.withValues(alpha: 0.5) : null,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Text(who, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15))),
+          Text(fcfa(asInt(row['amount'])), style: TextStyle(color: fc.gold, fontWeight: FontWeight.w700, fontSize: 16)),
+        ]),
+        Muted('${dateShort(date)} · ${timeOf(row['created_at'] as String)} · $sub'),
+        if (row['note'] != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(row['note'] as String)),
+        const SizedBox(height: 6),
+        PhotosView(photosOf(row), size: 56),
+        const SizedBox(height: 8),
+        Wrap(spacing: 6, runSpacing: 4, children: [
+          for (final x in decisions)
+            _DecisionChip(x, names[x.by]),
+          StatusChip(status),
+        ]),
+        if (status == 'rejected' && row['reject_reason'] != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text('Motif : ${row['reject_reason']}', style: TextStyle(color: fc.debt, fontSize: 12)),
+          ),
+        const SizedBox(height: 4),
+        Row(children: [
+          if (mine.value != null)
+            TextButton(onPressed: () => _decide(context, null), child: const Text('Annuler ma décision')),
+          const Spacer(),
+          if (mine.value != 'rejected')
+            TextButton(
+              onPressed: () => _decide(context, 'rejected'),
+              child: Text('Invalider', style: TextStyle(color: fc.debt)),
+            ),
+          const SizedBox(width: 4),
+          if (mine.value != 'validated')
+            FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(96, 40)),
+              onPressed: () => _decide(context, 'validated'),
+              child: const Text('Valider'),
+            ),
+        ]),
+      ]),
+    );
+  }
+}
+
+class _DecisionChip extends StatelessWidget {
+  final Decision d;
+  final String? byName;
+  const _DecisionChip(this.d, this.byName);
+  @override
+  Widget build(BuildContext context) {
+    final fc = context.fc;
+    final (icon, color) = switch (d.value) {
+      'validated' => (Icons.check, fc.ok),
+      'rejected' => (Icons.close, fc.debt),
+      _ => (Icons.remove, fc.muted),
+    };
+    return Tooltip(
+      message: byName ?? '',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: color.withValues(alpha: 0.5)),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 13, color: color),
+          const SizedBox(width: 3),
+          Text(d.levelLabel, style: TextStyle(fontSize: 11, color: color)),
+        ]),
+      ),
+    );
+  }
 }
 
 class _OpenReports extends StatelessWidget {
@@ -148,28 +235,35 @@ class _OpenReports extends StatelessWidget {
               EmptyState(icon: Icons.forum_outlined, title: 'Aucun signalement', body: 'Incidents et doléances arriveront ici.'),
             ]);
           }
+          Future<void> set(String id, String status) async {
+            try {
+              await Api.setReportStatus(id, status);
+              reload();
+            } catch (e) {
+              if (context.mounted) showError(context, e);
+            }
+          }
+
           return ListView(padding: const EdgeInsets.all(16), children: [
             ...rows.map((r) => Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: ReportTile(
                     r,
-                    action: r['status'] == 'ouvert'
-                        ? Align(
-                            alignment: Alignment.centerRight,
-                            child: TextButton.icon(
-                              icon: const Icon(Icons.check, size: 18),
-                              label: const Text('Marquer comme traité'),
-                              onPressed: () async {
-                                try {
-                                  await Api.closeReport(r['id'] as String);
-                                  reload();
-                                } catch (e) {
-                                  if (context.mounted) showError(context, e);
-                                }
-                              },
-                            ),
-                          )
-                        : null,
+                    action: Wrap(alignment: WrapAlignment.end, spacing: 4, children: [
+                      if (r['status'] != 'traite')
+                        TextButton.icon(
+                          icon: const Icon(Icons.check, size: 18),
+                          label: const Text('Traité'),
+                          onPressed: () => set(r['id'] as String, 'traite'),
+                        ),
+                      if (r['status'] != 'ouvert')
+                        TextButton(onPressed: () => set(r['id'] as String, 'ouvert'), child: const Text('Rouvrir')),
+                      if (r['status'] != 'rejete')
+                        TextButton(
+                          onPressed: () => set(r['id'] as String, 'rejete'),
+                          child: Text('Rejeter', style: TextStyle(color: context.fc.debt)),
+                        ),
+                    ]),
                   ),
                 )),
           ]);
@@ -178,7 +272,7 @@ class _OpenReports extends StatelessWidget {
 }
 
 // =====================================================================
-// Équipe : liste, création, fiche
+// Équipe : super administrateurs, administrateurs, chauffeurs
 // =====================================================================
 
 class MembersScreen extends StatelessWidget {
@@ -186,7 +280,8 @@ class MembersScreen extends StatelessWidget {
   const MembersScreen({super.key, required this.me});
 
   @override
-  Widget build(BuildContext context) => AsyncList<(List<Profile>, Map<String, LedgerResult>, List<Map<String, dynamic>>)>(
+  Widget build(BuildContext context) =>
+      AsyncList<(List<Profile>, Map<String, LedgerResult>, List<Map<String, dynamic>>)>(
         load: () async {
           final all = (await Api.members()).where((m) => m.id != me.id && m.role != 'owner').toList();
           final ledgers = <String, LedgerResult>{};
@@ -198,13 +293,23 @@ class MembersScreen extends StatelessWidget {
         builder: (context, data, reload) {
           final (all, ledgers, vehicles) = data;
           final plate = {for (final v in vehicles) v['id'] as String: (v['plate'] ?? v['name']) as String};
+          final byId = {for (final m in all) m.id: m};
+          final supers = all.where((m) => m.isSuperAdmin).toList();
           final admins = all.where((m) => m.isAdmin).toList();
           final drivers = all.where((m) => m.isDriver).toList();
 
           Future<void> add(String role) async {
             final ok = await Navigator.push<bool>(
-                context, MaterialPageRoute(builder: (_) => AddMemberScreen(me: me, role: role, vehicles: vehicles)));
+              context,
+              MaterialPageRoute(builder: (_) => AddMemberScreen(me: me, role: role, vehicles: vehicles, members: all)),
+            );
             if (ok == true) reload();
+          }
+
+          String managerLabel(Profile m) {
+            if (m.managerId == null) return 'sans responsable';
+            if (m.managerId == me.id) return 'rattaché à moi';
+            return 'resp. ${byId[m.managerId]?.fullName ?? '—'}';
           }
 
           Widget tile(Profile m) {
@@ -214,8 +319,12 @@ class MembersScreen extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 8),
               child: Tile(
                 onTap: () async {
-                  await Navigator.push(context,
-                      MaterialPageRoute(builder: (_) => MemberDetailScreen(me: me, member: m, vehicles: vehicles)));
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => MemberDetailScreen(me: me, member: m, vehicles: vehicles, members: all),
+                    ),
+                  );
                   reload();
                 },
                 child: Row(children: [
@@ -224,11 +333,17 @@ class MembersScreen extends StatelessWidget {
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Text(m.fullName, style: const TextStyle(fontWeight: FontWeight.w600)),
-                      Muted('${m.loginId}${m.vehicleId != null ? ' · ${plate[m.vehicleId] ?? ''}' : ''}'),
+                      Muted([
+                        m.loginId,
+                        if (m.vehicleId != null) plate[m.vehicleId] ?? '',
+                        if (!m.isSuperAdmin && !me.isAdmin) managerLabel(m),
+                      ].join(' · ')),
                     ]),
                   ),
                   if (!m.active)
                     Text('suspendu', style: TextStyle(color: fc.muted, fontSize: 12))
+                  else if (m.isDriver && !m.profileCompleted)
+                    Text('infos à remplir', style: TextStyle(color: fc.gold, fontSize: 12))
                   else if (l != null)
                     Text(l.openDebt > 0 ? '- ${money(l.openDebt)}' : 'à jour',
                         style: TextStyle(
@@ -244,7 +359,7 @@ class MembersScreen extends StatelessWidget {
               label: const Text('Ajouter un chauffeur'),
               onPressed: () => add('driver'),
             ),
-            if (me.isOwner) ...[
+            if (me.isTop) ...[
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 icon: const Icon(Icons.admin_panel_settings_outlined),
@@ -252,12 +367,22 @@ class MembersScreen extends StatelessWidget {
                 onPressed: () => add('admin'),
               ),
             ],
-            if (me.isOwner) SectionTitle('Administrateurs (${admins.length})'),
-            if (me.isOwner && admins.isEmpty) const Muted('Aucun administrateur.'),
-            if (me.isOwner) ...admins.map(tile),
+            if (me.isOwner) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.shield_outlined),
+                label: const Text('Ajouter un super administrateur'),
+                onPressed: () => add('superadmin'),
+              ),
+            ],
+            if (me.isOwner) SectionTitle('Super administrateurs (${supers.length})'),
+            if (me.isOwner && supers.isEmpty) const Muted('Aucun super administrateur.'),
+            if (me.isOwner) ...supers.map(tile),
+            if (me.isTop) SectionTitle('Administrateurs (${admins.length})'),
+            if (me.isTop && admins.isEmpty) const Muted('Aucun administrateur.'),
+            if (me.isTop) ...admins.map(tile),
             SectionTitle('Chauffeurs (${drivers.length})'),
-            if (drivers.isEmpty)
-              const EmptyState(icon: Icons.groups_outlined, title: 'Ajoutez votre premier chauffeur'),
+            if (drivers.isEmpty) const EmptyState(icon: Icons.groups_outlined, title: 'Ajoutez votre premier chauffeur'),
             ...drivers.map(tile),
           ]);
         },
@@ -270,11 +395,33 @@ String generatePassword() {
   return List.generate(6, (_) => chars[r.nextInt(chars.length)]).join();
 }
 
+/// Responsables possibles pour un compte de rôle [role], selon la personne connectée.
+List<Profile> managerChoices(Profile me, String role, List<Profile> members) {
+  if (role == 'superadmin' || me.isAdmin) return const [];
+  if (me.isOwner) {
+    return members
+        .where((m) => m.active && (role == 'admin' ? m.isSuperAdmin : (m.isSuperAdmin || m.isAdmin)))
+        .toList();
+  }
+  // Super administrateur : lui-même, ou ses administrateurs (pour un chauffeur).
+  return [
+    me,
+    if (role == 'driver') ...members.where((m) => m.active && m.isAdmin && m.managerId == me.id),
+  ];
+}
+
 class AddMemberScreen extends StatefulWidget {
   final Profile me;
   final String role;
   final List<Map<String, dynamic>> vehicles;
-  const AddMemberScreen({super.key, required this.me, required this.role, required this.vehicles});
+  final List<Profile> members;
+  const AddMemberScreen({
+    super.key,
+    required this.me,
+    required this.role,
+    required this.vehicles,
+    required this.members,
+  });
   @override
   State<AddMemberScreen> createState() => _AddMemberScreenState();
 }
@@ -285,6 +432,7 @@ class _AddMemberScreenState extends State<AddMemberScreen> {
   final _pw = TextEditingController();
   final _form = GlobalKey<FormState>();
   String? _vehicle;
+  late String? _manager = widget.me.isSuperAdmin ? widget.me.id : null;
   bool _busy = false;
 
   bool get _driver => widget.role == 'driver';
@@ -299,6 +447,7 @@ class _AddMemberScreenState extends State<AddMemberScreen> {
         password: _pw.text.trim(),
         role: widget.role,
         vehicleId: _vehicle,
+        managerId: _manager,
       );
       if (!mounted) return;
       await showCredentials(context, _name.text.trim(), _phone.text.replaceAll(' ', ''), r.loginId, _pw.text.trim());
@@ -311,85 +460,111 @@ class _AddMemberScreenState extends State<AddMemberScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: Text(_driver ? 'Nouveau chauffeur' : 'Nouvel administrateur')),
-        body: Form(
-          key: _form,
-          child: ListView(padding: const EdgeInsets.all(16), children: [
-            TextFormField(
-              controller: _name,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(labelText: 'Nom complet'),
-              validator: (v) => (v ?? '').trim().length < 2 ? 'Entrez le nom' : null,
+  Widget build(BuildContext context) {
+    final choices = managerChoices(widget.me, widget.role, widget.members);
+    final title = switch (widget.role) {
+      'superadmin' => 'Nouveau super administrateur',
+      'admin' => 'Nouvel administrateur',
+      _ => 'Nouveau chauffeur',
+    };
+    return Scaffold(
+      appBar: AppBar(title: Text(title)),
+      body: Form(
+        key: _form,
+        child: ListView(padding: const EdgeInsets.all(16), children: [
+          TextFormField(
+            controller: _name,
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(labelText: 'Nom complet'),
+            validator: (v) => (v ?? '').trim().length < 2 ? 'Entrez le nom' : null,
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _pw,
+            decoration: InputDecoration(
+              labelText: 'Code d\'accès (6 caractères minimum)',
+              suffixIcon: IconButton(
+                tooltip: 'Générer',
+                icon: const Icon(Icons.casino_outlined),
+                onPressed: () => setState(() => _pw.text = generatePassword()),
+              ),
+            ),
+            validator: (v) => (v ?? '').trim().length < 6 ? '6 caractères minimum, ou générez-en un' : null,
+          ),
+          const SizedBox(height: 8),
+          const Muted(
+            'Pas besoin d\'e-mail ni de téléphone. La personne se connecte avec l\'identifiant affiché '
+            'et ce code, puis choisit son nom d\'utilisateur et son mot de passe.',
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _phone,
+            keyboardType: TextInputType.phone,
+            decoration: const InputDecoration(labelText: 'Téléphone (facultatif, pour envoyer le code)'),
+            validator: (v) {
+              final s = (v ?? '').replaceAll(' ', '');
+              return s.isEmpty || RegExp(r'^\d{9}$').hasMatch(s) ? null : 'Numéro à 9 chiffres';
+            },
+          ),
+          if (choices.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String?>(
+              value: _manager,
+              decoration: const InputDecoration(labelText: 'Responsable'),
+              items: [
+                if (widget.me.isOwner)
+                  const DropdownMenuItem<String?>(value: null, child: Text('Sans responsable (pour l\'instant)')),
+                ...choices.map((m) => DropdownMenuItem<String?>(
+                      value: m.id,
+                      child: Text(m.id == widget.me.id ? 'Moi-même' : '${m.fullName} · ${m.roleLabel}'),
+                    )),
+              ],
+              onChanged: (v) => setState(() => _manager = v),
+            ),
+          ],
+          if (_driver) ...[
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String?>(
+              value: _vehicle,
+              decoration: const InputDecoration(labelText: 'Voiture affectée'),
+              items: [
+                const DropdownMenuItem<String?>(value: null, child: Text('Aucune pour l\'instant')),
+                ...widget.vehicles.map((v) => DropdownMenuItem<String?>(
+                      value: v['id'] as String,
+                      child: Text('${v['plate'] ?? ''} · ${v['name']}'),
+                    )),
+              ],
+              onChanged: (v) => setState(() => _vehicle = v),
             ),
             const SizedBox(height: 12),
-            TextFormField(
-              controller: _pw,
-              decoration: InputDecoration(
-                labelText: 'Code d\'accès (6 caractères minimum)',
-                suffixIcon: IconButton(
-                  tooltip: 'Générer',
-                  icon: const Icon(Icons.casino_outlined),
-                  onPressed: () => setState(() => _pw.text = generatePassword()),
-                ),
-              ),
-              validator: (v) => (v ?? '').trim().length < 6 ? '6 caractères minimum, ou générez-en un' : null,
-            ),
-            const SizedBox(height: 8),
-            const Muted(
-              'Pas besoin d\'e-mail ni de téléphone. La personne se connecte avec l\'identifiant affiché '
-              'et ce code, puis choisit son nom d\'utilisateur, son mot de passe et remplit ses informations.',
-            ),
-            const SizedBox(height: 12),
-            TextFormField(
-              controller: _phone,
-              keyboardType: TextInputType.phone,
-              decoration: const InputDecoration(labelText: 'Téléphone (facultatif, pour envoyer le code)'),
-              validator: (v) {
-                final s = (v ?? '').replaceAll(' ', '');
-                return s.isEmpty || RegExp(r'^\d{9}$').hasMatch(s) ? null : 'Numéro à 9 chiffres';
-              },
-            ),
-            if (_driver) ...[
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String?>(
-                value: _vehicle,
-                decoration: const InputDecoration(labelText: 'Voiture affectée'),
-                items: [
-                  const DropdownMenuItem<String?>(value: null, child: Text('Aucune pour l\'instant')),
-                  ...widget.vehicles.map((v) => DropdownMenuItem<String?>(
-                        value: v['id'] as String,
-                        child: Text('${v['plate'] ?? ''} · ${v['name']}'),
-                      )),
-                ],
-                onChanged: (v) => setState(() => _vehicle = v),
-              ),
-              const SizedBox(height: 12),
-              Tile(
-                child: Row(children: [
-                  Icon(Icons.calendar_month_outlined, color: context.fc.gold),
-                  const SizedBox(width: 10),
-                  const Expanded(
-                    child: Muted(
-                      'Versement par défaut : mar. à ven. 12 000 · sam. 10 000 · dim. et lun. repos. '
-                      'Modifiable ensuite dans la fiche du chauffeur.',
-                    ),
+            Tile(
+              child: Row(children: [
+                Icon(Icons.calendar_month_outlined, color: context.fc.gold),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Muted(
+                    'Versement par défaut : mar. à ven. 12 000 · sam. 10 000 · dim. et lun. sans versement. '
+                    'Modifiable ensuite dans la fiche du chauffeur.',
                   ),
-                ]),
-              ),
-            ],
-            if (!_driver) ...[
-              const SizedBox(height: 12),
-              const Muted(
-                'L\'administrateur peut valider les versements, gérer les chauffeurs et saisir pour eux. '
-                'Il ne voit pas vos investissements.',
-              ),
-            ],
-            const SizedBox(height: 20),
-            FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Création…' : 'Créer le compte')),
-          ]),
-        ),
-      );
+                ),
+              ]),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Muted(switch (widget.role) {
+            'superadmin' =>
+              'Le super administrateur gère la flotte comme vous (administrateurs, chauffeurs, voitures, validations), '
+                  'dans les limites de son équipe. Vous seul pouvez le créer ou le résilier.',
+            'admin' => 'L\'administrateur crée et gère ses chauffeurs et valide leurs versements et dépenses. '
+                'Il ne voit pas les investissements.',
+            _ => 'Le chauffeur ne voit que ses propres informations.',
+          }),
+          const SizedBox(height: 20),
+          FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Création…' : 'Créer le compte')),
+        ]),
+      ),
+    );
+  }
 }
 
 /// Affiche les accès à transmettre (WhatsApp, SMS ou copie).
@@ -451,7 +626,14 @@ class MemberDetailScreen extends StatefulWidget {
   final Profile me;
   final Profile member;
   final List<Map<String, dynamic>> vehicles;
-  const MemberDetailScreen({super.key, required this.me, required this.member, required this.vehicles});
+  final List<Profile> members;
+  const MemberDetailScreen({
+    super.key,
+    required this.me,
+    required this.member,
+    required this.vehicles,
+    required this.members,
+  });
   @override
   State<MemberDetailScreen> createState() => _MemberDetailScreenState();
 }
@@ -480,7 +662,7 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('Réinitialiser le mot de passe ?'),
-        content: Text('Un nouveau mot de passe sera créé pour ${m.fullName}. L\'ancien ne marchera plus.'),
+        content: Text('Un nouveau code sera créé pour ${m.fullName}. L\'ancien mot de passe ne marchera plus.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Annuler')),
           TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Réinitialiser')),
@@ -499,26 +681,30 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
 
   Future<void> _toggleActive() async {
     final suspend = m.active;
+    final word = m.isSuperAdmin ? (suspend ? 'Résilier' : 'Réactiver') : (suspend ? 'Suspendre' : 'Réactiver');
     final yes = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: Text(suspend ? 'Suspendre ${m.fullName} ?' : 'Réactiver ${m.fullName} ?'),
+        title: Text('$word ${m.fullName} ?'),
         content: Text(suspend
             ? 'Il ne pourra plus se connecter. Son historique reste enregistré.'
             : 'Il pourra de nouveau se connecter.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Annuler')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(suspend ? 'Suspendre' : 'Réactiver')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(word)),
         ],
       ),
     );
-    if (yes == true) _do(() => Api.updateMember(m, active: !suspend), suspend ? 'Compte suspendu' : 'Compte réactivé');
+    if (yes == true) _do(() => Api.updateMember(m, active: !suspend), suspend ? 'Compte désactivé' : 'Compte réactivé');
   }
 
   @override
   Widget build(BuildContext context) {
     final fc = context.fc;
+    final me = widget.me;
     final vName = {for (final v in widget.vehicles) v['id'] as String: '${v['plate'] ?? ''} · ${v['name']}'};
+    final choices = managerChoices(me, m.role, widget.members.where((x) => x.id != m.id).toList());
+    final canReassign = !me.isAdmin && !m.isSuperAdmin;
     Future<void> open(Widget page) => Navigator.push(context, MaterialPageRoute(builder: (_) => page));
     return Scaffold(
       appBar: AppBar(title: Text(m.fullName)),
@@ -529,35 +715,75 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
             const SizedBox(width: 12),
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('${m.roleLabel}${m.active ? '' : ' · suspendu'}', style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text('${m.roleLabel}${m.active ? '' : ' · désactivé'}', style: const TextStyle(fontWeight: FontWeight.w600)),
                 SelectableText('Identifiant : ${m.loginId}', style: TextStyle(color: fc.gold)),
                 if (m.phone != null) Muted('Tél. ${m.phone}'),
               ]),
             ),
           ]),
         ),
-        const SectionTitle('Informations personnelles'),
-        IdentityCard(m),
+        if (canReassign && choices.isNotEmpty) ...[
+          const SectionTitle('Responsable'),
+          DropdownButtonFormField<String?>(
+            value: choices.any((c) => c.id == m.managerId) ? m.managerId : null,
+            decoration: const InputDecoration(labelText: 'Rattaché à'),
+            items: [
+              if (me.isOwner || m.managerId == null)
+                const DropdownMenuItem<String?>(value: null, child: Text('Sans responsable')),
+              ...choices.map((c) => DropdownMenuItem<String?>(
+                    value: c.id,
+                    child: Text(c.id == me.id ? 'Moi-même' : '${c.fullName} · ${c.roleLabel}'),
+                  )),
+            ],
+            onChanged: (v) => _do(() => Api.setManager(m.id, v), 'Responsable mis à jour'),
+          ),
+        ],
         if (m.isDriver) ...[
+          const SectionTitle('Informations personnelles'),
+          IdentityCard(m),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.folder_shared_outlined),
+            label: const Text('Papiers et autres documents'),
+            onPressed: () => open(Scaffold(
+              appBar: AppBar(title: Text('Papiers · ${m.fullName}')),
+              body: PapersScreen(member: m, viewer: me),
+            )),
+          ),
           const SectionTitle('Activité'),
           Row(children: [
-            Expanded(child: ActionTile(icon: Icons.today_outlined, label: 'Sa journée', onTap: () => open(
-                Scaffold(appBar: AppBar(title: Text(m.fullName)), body: TodayScreen(driver: m, viewer: widget.me))))),
+            Expanded(
+                child: ActionTile(
+                    icon: Icons.today_outlined,
+                    label: 'Sa journée',
+                    onTap: () => open(Scaffold(
+                        appBar: AppBar(title: Text(m.fullName)), body: TodayScreen(driver: m, viewer: me))))),
             const SizedBox(width: 10),
-            Expanded(child: ActionTile(icon: Icons.event_busy_outlined, label: 'Ses dettes', onTap: () => open(
-                Scaffold(appBar: AppBar(title: Text('Dettes · ${m.fullName}')), body: LedgerScreen(driver: m, viewer: widget.me))))),
+            Expanded(
+                child: ActionTile(
+                    icon: Icons.event_busy_outlined,
+                    label: 'Ses dettes',
+                    onTap: () => open(Scaffold(
+                        appBar: AppBar(title: Text('Dettes · ${m.fullName}')),
+                        body: LedgerScreen(driver: m, viewer: me))))),
           ]),
           const SizedBox(height: 10),
           Row(children: [
-            Expanded(child: ActionTile(icon: Icons.payments_outlined, label: 'Saisir un versement',
-                onTap: () => open(PaymentForm(driver: m, by: widget.me)))),
+            Expanded(
+                child: ActionTile(
+                    icon: Icons.payments_outlined,
+                    label: 'Saisir un versement',
+                    onTap: () => open(PaymentForm(driver: m, by: me)))),
             const SizedBox(width: 10),
-            Expanded(child: ActionTile(icon: Icons.local_gas_station_outlined, label: 'Saisir une dépense',
-                onTap: () => open(ExpenseForm(driver: m, by: widget.me)))),
+            Expanded(
+                child: ActionTile(
+                    icon: Icons.local_gas_station_outlined,
+                    label: 'Saisir une dépense',
+                    onTap: () => open(ExpenseForm(driver: m, by: me)))),
           ]),
           const SectionTitle('Voiture'),
           DropdownButtonFormField<String?>(
-            value: m.vehicleId,
+            value: vName.containsKey(m.vehicleId) ? m.vehicleId : null,
             decoration: const InputDecoration(labelText: 'Voiture affectée'),
             items: [
               const DropdownMenuItem<String?>(value: null, child: Text('Aucune')),
@@ -568,14 +794,15 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
               'Voiture mise à jour',
             ),
           ),
-          SectionTitle('Calendrier de versement', trailing: TextButton(
-            onPressed: () async {
-              final s = await Navigator.push<Map<int, int>>(
-                  context, MaterialPageRoute(builder: (_) => ScheduleEditor(initial: m.schedule)));
-              if (s != null) _do(() => Api.updateMember(m, schedule: s), 'Calendrier enregistré');
-            },
-            child: const Text('Modifier'),
-          )),
+          SectionTitle('Calendrier de versement',
+              trailing: TextButton(
+                onPressed: () async {
+                  final s = await Navigator.push<Map<int, int>>(
+                      context, MaterialPageRoute(builder: (_) => ScheduleEditor(initial: m.schedule)));
+                  if (s != null) _do(() => Api.updateMember(m, schedule: s), 'Calendrier enregistré');
+                },
+                child: const Text('Modifier'),
+              )),
           Tile(
             child: Column(children: [
               for (var d = 1; d <= 7; d++)
@@ -583,8 +810,9 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
                   padding: const EdgeInsets.symmetric(vertical: 3),
                   child: Row(children: [
                     Expanded(child: Text(dayName(d)[0].toUpperCase() + dayName(d).substring(1))),
-                    Text((m.schedule[d] ?? 0) == 0 ? 'repos' : fcfa(m.schedule[d]!),
-                        style: TextStyle(color: (m.schedule[d] ?? 0) == 0 ? fc.muted : null, fontWeight: FontWeight.w500)),
+                    Text((m.schedule[d] ?? 0) == 0 ? 'pas de versement' : fcfa(m.schedule[d]!),
+                        style: TextStyle(
+                            color: (m.schedule[d] ?? 0) == 0 ? fc.muted : null, fontWeight: FontWeight.w500)),
                   ]),
                 ),
             ]),
@@ -598,10 +826,13 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
         ),
         const SizedBox(height: 8),
         OutlinedButton.icon(
-          style: OutlinedButton.styleFrom(foregroundColor: m.active ? fc.debt : fc.ok,
+          style: OutlinedButton.styleFrom(
+              foregroundColor: m.active ? fc.debt : fc.ok,
               side: BorderSide(color: (m.active ? fc.debt : fc.ok).withValues(alpha: 0.6))),
           icon: Icon(m.active ? Icons.lock_outline : Icons.lock_open_outlined),
-          label: Text(m.active ? 'Suspendre le compte' : 'Réactiver le compte'),
+          label: Text(m.active
+              ? (m.isSuperAdmin ? 'Résilier le compte' : 'Suspendre le compte')
+              : 'Réactiver le compte'),
           onPressed: _toggleActive,
         ),
         const AppFooter(),
@@ -610,7 +841,7 @@ class _MemberDetailScreenState extends State<MemberDetailScreen> {
   }
 }
 
-/// Montant attendu pour chaque jour de la semaine (0 = repos).
+/// Montant attendu pour chaque jour de la semaine (0 = pas de versement).
 class ScheduleEditor extends StatefulWidget {
   final Map<int, int> initial;
   const ScheduleEditor({super.key, required this.initial});
@@ -627,7 +858,8 @@ class _ScheduleEditorState extends State<ScheduleEditor> {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Calendrier de versement')),
         body: ListView(padding: const EdgeInsets.all(16), children: [
-          const Muted('Mettez 0 pour un jour de repos : aucune saisie demandée et aucune dette ce jour-là.', size: 13),
+          const Muted('Mettez 0 pour un jour sans versement : aucune saisie demandée et aucune dette ce jour-là.',
+              size: 13),
           const SizedBox(height: 12),
           for (var d = 1; d <= 7; d++)
             Padding(

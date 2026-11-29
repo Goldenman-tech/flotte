@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -26,7 +24,7 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
   late final _phone = TextEditingController(text: widget.me.phone ?? '');
   late final _idNumber = TextEditingController(text: widget.me.idNumber ?? '');
   late DateTime? _birth = widget.me.birthDate;
-  Uint8List? _idPhoto, _licensePhoto;
+  PickedPhoto? _idPhoto, _licensePhoto;
   final _form = GlobalKey<FormState>();
   bool _busy = false;
 
@@ -56,9 +54,9 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
       if (wanted != widget.me.loginId.toLowerCase()) {
         await Api.changeMyUsername(wanted);
       }
-      final idPath = _idPhoto != null ? await Api.uploadPhoto(widget.me, 'identite', _idPhoto!) : null;
+      final idPath = _idPhoto != null ? await Api.uploadPhoto(widget.me, 'identite', _idPhoto!.bytes) : null;
       final licPath =
-          _licensePhoto != null ? await Api.uploadPhoto(widget.me, 'identite', _licensePhoto!) : null;
+          _licensePhoto != null ? await Api.uploadPhoto(widget.me, 'identite', _licensePhoto!.bytes) : null;
       await Api.completeMyProfile(
         phone: _phone.text.replaceAll(' ', ''),
         birthDate: _birth!,
@@ -158,6 +156,11 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
                 : 'Photo de la carte d\'identité',
             onChanged: (b) => _idPhoto = b,
           ),
+          if (widget.me.idPhotoPath != null)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: PhotoButton(widget.me.idPhotoPath, label: 'Voir ma carte d\'identité'),
+            ),
           if (_isDriver) ...[
             const SizedBox(height: 10),
             PhotoField(
@@ -166,6 +169,11 @@ class _ProfileSetupScreenState extends State<ProfileSetupScreen> {
                   : 'Photo du permis de conduire',
               onChanged: (b) => _licensePhoto = b,
             ),
+            if (widget.me.licensePhotoPath != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: PhotoButton(widget.me.licensePhotoPath, label: 'Voir mon permis'),
+              ),
           ],
           const SizedBox(height: 22),
           FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Envoi…' : 'Enregistrer')),

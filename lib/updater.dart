@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_filex/open_filex.dart';
@@ -31,7 +32,7 @@ class Updater {
           .timeout(const Duration(seconds: 15));
       if (r.statusCode != 200) return null;
       final j = jsonDecode(r.body) as Map<String, dynamic>;
-      final current = int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0;
+      final current = await currentBuild();
       final build = (j['build'] as num).toInt();
       final minBuild = ((j['min_build'] ?? 0) as num).toInt();
       if (build <= current) return null;
@@ -39,13 +40,32 @@ class Updater {
         j['version'].toString(),
         build,
         minBuild,
-        j['apk_url'] as String,
+        await _apkFor(j),
         (j['notes'] ?? '') as String,
         current < minBuild,
       );
     } catch (_) {
       return null;
     }
+  }
+
+  /// Numéro de build installé. Les APK par processeur ajoutent 1000, 2000… : on les retire.
+  static Future<int> currentBuild() async =>
+      (int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0) % 1000;
+
+  /// Choisit l'APK le plus léger compatible avec le processeur du téléphone.
+  static Future<String> _apkFor(Map<String, dynamic> j) async {
+    final fallback = j['apk_url'] as String;
+    final apks = j['apks'];
+    if (apks is! Map || !Platform.isAndroid) return fallback;
+    try {
+      final abis = (await DeviceInfoPlugin().androidInfo).supportedAbis;
+      for (final abi in abis) {
+        final url = apks[abi];
+        if (url is String) return url;
+      }
+    } catch (_) {}
+    return (apks['universal'] as String?) ?? fallback;
   }
 
   /// Vérifie au démarrage et propose la mise à jour (obligatoire ou non).

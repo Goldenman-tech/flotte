@@ -7,6 +7,7 @@ import '../models.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'driver_screens.dart';
+import 'manager_screens.dart';
 
 // =====================================================================
 // Tableau de bord du propriétaire
@@ -35,10 +36,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final to = DateTime(_month.year, _month.month + 1, 0);
     final results = await Future.wait([
       Api.payments(from: from, to: to, excludeRejected: true),
-      Api.expenses(from: from, to: to),
-      Api.costs(),
+      Api.expenses(from: from, to: to, kind: 'exploitation'),
+      sb.from('expenses').select('amount').eq('status', 'validated').eq('kind', 'depart'),
       sb.from('payments').select('amount').eq('status', 'validated'),
-      sb.from('expenses').select('amount').eq('status', 'validated'),
+      sb.from('expenses').select('amount').eq('status', 'validated').eq('kind', 'exploitation'),
       Api.reports(status: 'ouvert'),
       Api.members(role: 'driver'),
     ]);
@@ -200,24 +201,24 @@ class VehiclesScreen extends StatelessWidget {
         load: () async {
           final r = await Future.wait([
             Api.vehicles(),
-            Api.costs(),
+            sb.from('expenses').select('vehicle_id, amount, kind').eq('status', 'validated'),
             sb.from('payments').select('vehicle_id, amount').eq('status', 'validated'),
           ]);
           return (r[0], r[1], r[2]);
         },
         builder: (context, data, reload) {
-          final (vehicles, costs, pays) = data;
+          final (vehicles, exps, pays) = data;
           final fc = context.fc;
-          int total(List<Map<String, dynamic>> rows, String id) =>
-              rows.where((r) => r['vehicle_id'] == id).fold(0, (a, r) => a + asInt(r['amount']));
+          int total(List<Map<String, dynamic>> rows, String id, [String? kind]) => rows
+              .where((r) => r['vehicle_id'] == id && (kind == null || r['kind'] == kind))
+              .fold(0, (a, r) => a + asInt(r['amount']));
 
           return ListView(padding: const EdgeInsets.all(16), children: [
             FilledButton.icon(
               icon: const Icon(Icons.add),
               label: const Text('Ajouter une voiture'),
               onPressed: () async {
-                final ok = await Navigator.push<bool>(
-                    context, MaterialPageRoute(builder: (_) => VehicleForm(me: me)));
+                final ok = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => VehicleForm(me: me)));
                 if (ok == true) reload();
               },
             ),
@@ -226,12 +227,14 @@ class VehiclesScreen extends StatelessWidget {
               const EmptyState(
                 icon: Icons.local_taxi_outlined,
                 title: 'Ajoutez votre première voiture',
-                body: 'Puis notez tout ce qu\'elle vous a coûté pour démarrer : achat, vignette, carte grise, carte bleue…',
+                body: 'Puis notez tout ce qu\'elle a coûté pour démarrer : achat, vignette, carte grise, carte bleue…',
               ),
             ...vehicles.map((v) {
-              final invested = total(costs, v['id'] as String);
-              final earned = total(pays, v['id'] as String);
-              final roi = invested > 0 ? (earned / invested).clamp(0.0, 1.0) : 0.0;
+              final id = v['id'] as String;
+              final invested = total(exps, id, 'depart');
+              final running = total(exps, id, 'exploitation');
+              final earned = total(pays, id);
+              final roi = invested > 0 ? ((earned - running) / invested).clamp(0.0, 1.0) : 0.0;
               return Padding(
                 padding: const EdgeInsets.only(top: 10),
                 child: Tile(
@@ -252,16 +255,17 @@ class VehiclesScreen extends StatelessWidget {
                     ]),
                     const SizedBox(height: 8),
                     Row(children: [
-                      Expanded(child: Muted('Investi : ${fcfa(invested)}')),
+                      Expanded(child: Muted('Départ : ${fcfa(invested)}')),
                       Muted('Versé : ${fcfa(earned)}'),
                     ]),
+                    Muted('Dépenses d\'exploitation : ${fcfa(running)}'),
                     const SizedBox(height: 8),
                     ClipRRect(
                       borderRadius: BorderRadius.circular(3),
                       child: LinearProgressIndicator(value: roi, minHeight: 6, color: fc.gold, backgroundColor: fc.border),
                     ),
                     const SizedBox(height: 4),
-                    Muted(invested > 0 ? 'Amortie à ${(roi * 100).round()} %' : 'Aucune dépense de départ notée'),
+                    Muted(invested > 0 ? 'Amortie à ${(roi * 100).round()} %' : 'Aucun investissement de départ noté'),
                   ]),
                 ),
               );
@@ -345,6 +349,7 @@ class _VehicleFormState extends State<VehicleForm> {
       );
 }
 
+/// Fiche d'une voiture : un seul compte de dépenses, quel que soit l'auteur.
 class VehicleDetailScreen extends StatefulWidget {
   final Profile me;
   final Map<String, dynamic> vehicle;
@@ -355,117 +360,149 @@ class VehicleDetailScreen extends StatefulWidget {
 
 class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
   late Map<String, dynamic> v = widget.vehicle;
-  final _listKey = GlobalKey<AsyncListState<List<Map<String, dynamic>>>>();
+  final _listKey = GlobalKey<AsyncListState<(List<Map<String, dynamic>>, Map<String, String>)>>();
+  String _filter = 'tout';
 
   @override
   Widget build(BuildContext context) {
     final fc = context.fc;
+    final me = widget.me;
     return Scaffold(
       appBar: AppBar(
         title: Text('${v['name']}'),
         actions: [
-          IconButton(
-            tooltip: 'Modifier',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: () async {
-              final ok = await Navigator.push<bool>(
-                  context, MaterialPageRoute(builder: (_) => VehicleForm(me: widget.me, vehicle: v)));
-              if (ok == true) {
-                final fresh = await sb.from('vehicles').select().eq('id', v['id'] as String).single();
-                setState(() => v = fresh);
-              }
-            },
-          ),
+          if (me.isTop)
+            IconButton(
+              tooltip: 'Modifier',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () async {
+                final ok = await Navigator.push<bool>(
+                    context, MaterialPageRoute(builder: (_) => VehicleForm(me: me, vehicle: v)));
+                if (ok == true) {
+                  final fresh = await sb.from('vehicles').select().eq('id', v['id'] as String).single();
+                  setState(() => v = fresh);
+                }
+              },
+            ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: Theme.of(context).colorScheme.primary,
-        foregroundColor: Gold.onGold,
-        icon: const Icon(Icons.add),
-        label: const Text('Ajouter une dépense'),
-        onPressed: () async {
-          final ok = await Navigator.push<bool>(
-              context, MaterialPageRoute(builder: (_) => CostForm(me: widget.me, vehicleId: v['id'] as String)));
-          if (ok == true) _listKey.currentState?.reload();
-        },
-      ),
-      body: AsyncList<List<Map<String, dynamic>>>(
+      floatingActionButton: me.isTop
+          ? FloatingActionButton.extended(
+              backgroundColor: Theme.of(context).colorScheme.primary,
+              foregroundColor: Gold.onGold,
+              icon: const Icon(Icons.add),
+              label: const Text('Ajouter une dépense'),
+              onPressed: () async {
+                final ok = await Navigator.push<bool>(
+                    context, MaterialPageRoute(builder: (_) => CostForm(me: me, vehicleId: v['id'] as String)));
+                if (ok == true) _listKey.currentState?.reload();
+              },
+            )
+          : null,
+      body: AsyncList<(List<Map<String, dynamic>>, Map<String, String>)>(
         key: _listKey,
-        load: () => Api.costs(vehicleId: v['id'] as String),
-        builder: (context, rows, reload) {
-          final byCat = <String, int>{};
-          for (final r in rows) {
-            byCat[r['category'] as String] = (byCat[r['category']] ?? 0) + asInt(r['amount']);
-          }
-          final total = byCat.values.fold(0, (a, b) => a + b);
+        load: () async => (await Api.expenses(vehicleId: v['id'] as String), await Api.names()),
+        builder: (context, data, reload) {
+          final (rows, names) = data;
+          int sum(String kind) => rows
+              .where((r) => r['kind'] == kind && r['status'] == 'validated')
+              .fold(0, (a, r) => a + asInt(r['amount']));
+          final pending = rows.where((r) => r['status'] == 'pending').length;
+          final shown = rows.where((r) => _filter == 'tout' || r['kind'] == _filter).toList();
           return ListView(padding: const EdgeInsets.fromLTRB(16, 16, 16, 90), children: [
             Tile(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Muted([v['plate'], v['kind'], v['year']].where((e) => e != null).join(' · ')),
-                const SizedBox(height: 6),
-                const Muted('Total investi'),
-                Text(fcfa(total), style: TextStyle(color: fc.gold, fontSize: 26, fontWeight: FontWeight.w700)),
-              ]),
-            ),
-            if (byCat.isNotEmpty) const SectionTitle('Par catégorie'),
-            if (byCat.isNotEmpty)
-              Tile(
-                child: Column(children: [
-                  for (final e in byCat.entries)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Row(children: [Expanded(child: Text(e.key)), Text(money(e.value))]),
-                    ),
-                ]),
-              ),
-            const SectionTitle('Toutes les dépenses'),
-            if (rows.isEmpty)
-              const EmptyState(
-                icon: Icons.receipt_long_outlined,
-                title: 'Aucune dépense notée',
-                body: 'Achat, vignette, carte grise, carte bleue, dépannage, démarrage de l\'activité…',
-              ),
-            ...rows.map((r) => Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Tile(
-                    padding: const EdgeInsets.fromLTRB(14, 6, 4, 6),
-                    child: Row(children: [
-                      Expanded(
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Text(r['category'] as String, style: const TextStyle(fontWeight: FontWeight.w500)),
-                          Muted('${dateShort(parseDate(r['cost_date'] as String))}'
-                              '${r['label'] != null ? ' · ${r['label']}' : ''}'),
-                        ]),
-                      ),
-                      Text(money(asInt(r['amount'])), style: const TextStyle(fontWeight: FontWeight.w600)),
-                      IconButton(
-                        tooltip: 'Supprimer',
-                        icon: Icon(Icons.delete_outline, color: fc.muted, size: 20),
-                        onPressed: () async {
-                          final yes = await showDialog<bool>(
-                            context: context,
-                            builder: (_) => AlertDialog(
-                              title: const Text('Supprimer cette dépense ?'),
-                              content: Text('${r['category']} · ${fcfa(asInt(r['amount']))}\n'
-                                  'La suppression reste visible dans le journal.'),
-                              actions: [
-                                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Annuler')),
-                                TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Supprimer')),
-                              ],
-                            ),
-                          );
-                          if (yes != true) return;
-                          try {
-                            await Api.deleteCost(r['id'] as String);
-                            reload();
-                          } catch (e) {
-                            if (context.mounted) showError(context, e);
-                          }
-                        },
-                      ),
+                const SizedBox(height: 8),
+                Row(children: [
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      const Muted('Investissement de départ'),
+                      Text(money(sum('depart')),
+                          style: TextStyle(color: fc.gold, fontSize: 20, fontWeight: FontWeight.w700)),
                     ]),
                   ),
-                )),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      const Muted('Exploitation'),
+                      Text(money(sum('exploitation')), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                    ]),
+                  ),
+                ]),
+                if (pending > 0) ...[
+                  const SizedBox(height: 6),
+                  Text('$pending dépense${pending > 1 ? 's' : ''} en attente de validation',
+                      style: TextStyle(color: fc.gold, fontSize: 12)),
+                ],
+              ]),
+            ),
+            const SizedBox(height: 12),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'tout', label: Text('Tout')),
+                ButtonSegment(value: 'depart', label: Text('Départ')),
+                ButtonSegment(value: 'exploitation', label: Text('Exploitation')),
+              ],
+              selected: {_filter},
+              showSelectedIcon: false,
+              onSelectionChanged: (s) => setState(() => _filter = s.first),
+            ),
+            const SectionTitle('Compte de dépenses'),
+            if (shown.isEmpty)
+              const EmptyState(
+                icon: Icons.receipt_long_outlined,
+                title: 'Aucune dépense',
+                body: 'Les dépenses du chauffeur, de l\'administration et les vôtres arrivent toutes ici.',
+              ),
+            ...shown.map((r) {
+              final driver = r['driver'] as Map?;
+              final author = driver?['full_name'] as String? ?? names[r['created_by']] ?? '—';
+              final photos = photosOf(r);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Tile(
+                  onTap: me.isManager
+                      ? () async {
+                          await showModalBottomSheet(
+                            context: context,
+                            isScrollControlled: true,
+                            showDragHandle: true,
+                            builder: (ctx) => SingleChildScrollView(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                              child: DecisionTile(
+                                me: me,
+                                table: 'expenses',
+                                row: r,
+                                names: names,
+                                onChanged: () {
+                                  Navigator.pop(ctx);
+                                  reload();
+                                },
+                              ),
+                            ),
+                          );
+                        }
+                      : null,
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Row(children: [
+                      Expanded(
+                        child: Text(r['category'] as String, style: const TextStyle(fontWeight: FontWeight.w600)),
+                      ),
+                      Text(money(asInt(r['amount'])), style: const TextStyle(fontWeight: FontWeight.w700)),
+                    ]),
+                    Muted('${dateShort(parseDate(r['exp_date'] as String))} · saisi par $author'),
+                    if (r['note'] != null) Text(r['note'] as String, style: const TextStyle(fontSize: 13)),
+                    const SizedBox(height: 4),
+                    Row(children: [
+                      _KindChip(r['kind'] as String),
+                      const SizedBox(width: 6),
+                      StatusChip(r['status'] as String),
+                    ]),
+                    if (photos.isNotEmpty) ...[const SizedBox(height: 6), PhotosView(photos, size: 52)],
+                  ]),
+                ),
+              );
+            }),
           ]);
         },
       ),
@@ -473,6 +510,22 @@ class _VehicleDetailScreenState extends State<VehicleDetailScreen> {
   }
 }
 
+class _KindChip extends StatelessWidget {
+  final String kind;
+  const _KindChip(this.kind);
+  @override
+  Widget build(BuildContext context) {
+    final depart = kind == 'depart';
+    final c = depart ? context.fc.gold : context.fc.muted;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), border: Border.all(color: c.withValues(alpha: 0.6))),
+      child: Text(depart ? 'départ' : 'exploitation', style: TextStyle(color: c, fontSize: 11)),
+    );
+  }
+}
+
+/// Dépense de la voiture saisie par le propriétaire ou le super administrateur.
 class CostForm extends StatefulWidget {
   final Profile me;
   final String vehicleId;
@@ -485,16 +538,47 @@ class _CostFormState extends State<CostForm> {
   final _amount = TextEditingController();
   final _label = TextEditingController();
   final _form = GlobalKey<FormState>();
-  String _cat = costCategories.first;
+  String _cat = '';
+  String _kind = 'depart';
+  bool _kindTouched = false;
   DateTime _date = DateTime.now();
+  List<PickedPhoto> _photos = [];
   bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _guessKind();
+  }
+
+  /// Avant le premier versement de la voiture : investissement de départ ; après : exploitation.
+  Future<void> _guessKind() async {
+    if (_kindTouched) return;
+    try {
+      final started = await Api.vehicleHasPaymentsBefore(widget.vehicleId, _date);
+      if (mounted && !_kindTouched) setState(() => _kind = started ? 'exploitation' : 'depart');
+    } catch (_) {}
+  }
 
   Future<void> _submit() async {
     if (!_form.currentState!.validate()) return;
+    if (_cat.length < 2) {
+      showError(context, 'Choisissez ou écrivez le type de dépense.');
+      return;
+    }
     setState(() => _busy = true);
     try {
-      await Api.addCost(widget.me.ownerId, widget.vehicleId, _cat,
-          _label.text.trim().isEmpty ? null : _label.text.trim(), int.parse(_amount.text), _date);
+      final photos = await Api.uploadPhotos(widget.me, 'factures', _photos);
+      await Api.addExpense(
+        ownerId: widget.me.ownerId,
+        vehicleId: widget.vehicleId,
+        category: _cat,
+        amount: int.parse(_amount.text),
+        kind: _kind,
+        note: _label.text.trim().isEmpty ? null : _label.text.trim(),
+        photos: photos,
+        date: _date,
+      );
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted) showError(context, e);
@@ -509,21 +593,36 @@ class _CostFormState extends State<CostForm> {
         body: Form(
           key: _form,
           child: ListView(padding: const EdgeInsets.all(16), children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: costCategories
-                  .map((c) => ChoiceChip(label: Text(c), selected: _cat == c, onSelected: (_) => setState(() => _cat = c)))
-                  .toList(),
+            CategoryPicker(base: costCategories, onChanged: (c) => _cat = c),
+            const SizedBox(height: 14),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'depart', label: Text('Investissement de départ')),
+                ButtonSegment(value: 'exploitation', label: Text('Exploitation')),
+              ],
+              selected: {_kind},
+              showSelectedIcon: false,
+              onSelectionChanged: (s) => setState(() {
+                _kind = s.first;
+                _kindTouched = true;
+              }),
             ),
             const SizedBox(height: 14),
             AmountField(controller: _amount),
             const SizedBox(height: 12),
-            TextField(controller: _label, decoration: const InputDecoration(labelText: 'Détail (facultatif)')),
+            TextField(controller: _label, decoration: const InputDecoration(labelText: 'Détail (facultatif)'), maxLines: 2),
             const SizedBox(height: 12),
-            DateField(value: _date, onChanged: (d) => setState(() => _date = d)),
+            DateField(
+              value: _date,
+              onChanged: (d) {
+                setState(() => _date = d);
+                _guessKind();
+              },
+            ),
+            const SizedBox(height: 12),
+            MultiPhotoField(label: 'Photos des factures, reçus…', onChanged: (p) => _photos = p),
             const SizedBox(height: 20),
-            FilledButton(onPressed: _busy ? null : _submit, child: const Text('Enregistrer')),
+            FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Envoi…' : 'Enregistrer')),
           ]),
         ),
       );

@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 
 import '../api.dart';
@@ -256,28 +254,27 @@ class _PaymentFormState extends State<PaymentForm> {
   final _form = GlobalKey<FormState>();
   String _method = 'especes';
   DateTime _date = DateTime.now();
-  Uint8List? _photo;
+  List<PickedPhoto> _photos = [];
   bool _busy = false;
 
   bool get _mobile => _method != 'especes';
 
   Future<void> _submit() async {
     if (!_form.currentState!.validate()) return;
-    if (_mobile && _photo == null && !widget.by.isManager) {
-      showError(context, 'Prenez une photo de la preuve de transfert.');
+    if (_mobile && _photos.isEmpty && !widget.by.isManager) {
+      showError(context, 'Ajoutez la capture d\'écran ou la photo de la preuve de transfert.');
       return;
     }
     setState(() => _busy = true);
     try {
-      final path = _photo != null ? await Api.uploadPhoto(widget.by, 'versements', _photo!) : null;
+      final photos = await Api.uploadPhotos(widget.by, 'versements', _photos);
       await Api.addPayment(
         driver: widget.driver,
-        by: widget.by,
         amount: int.parse(_amount.text),
         method: _method,
         reference: _ref.text.trim().isEmpty ? null : _ref.text.trim(),
         note: _note.text.trim().isEmpty ? null : _note.text.trim(),
-        photoPath: path,
+        photos: photos,
         date: _date,
       );
       if (!mounted) return;
@@ -314,12 +311,15 @@ class _PaymentFormState extends State<PaymentForm> {
                 validator: (v) => (v ?? '').trim().isEmpty ? 'Entrez la référence' : null,
               ),
             ],
-            if (widget.by.isManager) ...[
+            if (widget.by.canPickPastDates) ...[
               const SizedBox(height: 12),
               DateField(value: _date, onChanged: (d) => setState(() => _date = d)),
             ],
             const SizedBox(height: 12),
-            PhotoField(label: _mobile ? 'Photo de la preuve (obligatoire)' : 'Photo (facultatif)', onChanged: (b) => _photo = b),
+            MultiPhotoField(
+              label: _mobile ? 'Capture ou photo de la preuve (obligatoire)' : 'Photos (facultatif)',
+              onChanged: (p) => _photos = p,
+            ),
             const SizedBox(height: 12),
             TextField(controller: _note, decoration: const InputDecoration(labelText: 'Commentaire (facultatif)'), maxLines: 2),
             const SizedBox(height: 20),
@@ -329,7 +329,78 @@ class _PaymentFormState extends State<PaymentForm> {
       );
 }
 
-/// Dépense faite par le chauffeur (carburant, réparation…).
+/// Choix d'une catégorie : boutons connus + « Autre » avec un nom libre (mémorisé ensuite).
+class CategoryPicker extends StatefulWidget {
+  final List<String> base;
+  final ValueChanged<String> onChanged;
+  const CategoryPicker({super.key, required this.base, required this.onChanged});
+  @override
+  State<CategoryPicker> createState() => _CategoryPickerState();
+}
+
+class _CategoryPickerState extends State<CategoryPicker> {
+  late String _selected = widget.base.first;
+  final _other = TextEditingController();
+  List<String> _known = [];
+  bool _otherMode = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _known = List.of(widget.base);
+    Api.usedCategories().then((used) {
+      if (!mounted) return;
+      setState(() {
+        for (final c in used) {
+          if (!_known.any((k) => k.toLowerCase() == c.toLowerCase()) && c != 'Autre') _known.insert(_known.length - 1, c);
+        }
+      });
+    }).catchError((_) {});
+    widget.onChanged(_selected);
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: _known.map((c) {
+            final isOther = c == 'Autre';
+            final selected = isOther ? _otherMode : (!_otherMode && _selected == c);
+            return ChoiceChip(
+              avatar: isOther ? const Icon(Icons.edit_outlined, size: 16) : null,
+              label: Text(isOther ? 'Autre…' : c),
+              selected: selected,
+              onSelected: (_) => setState(() {
+                _otherMode = isOther;
+                if (!isOther) {
+                  _selected = c;
+                  widget.onChanged(c);
+                } else {
+                  widget.onChanged(_other.text.trim());
+                }
+              }),
+            );
+          }).toList(),
+        ),
+        if (_otherMode) ...[
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _other,
+            autofocus: true,
+            textCapitalization: TextCapitalization.sentences,
+            decoration: const InputDecoration(
+              labelText: 'Nom de la dépense',
+              hintText: 'Habillage de l\'intérieur de la voiture',
+            ),
+            onChanged: (v) => widget.onChanged(v.trim()),
+            validator: (v) => _otherMode && (v ?? '').trim().length < 2 ? 'Écrivez le nom de la dépense' : null,
+          ),
+        ],
+      ]);
+}
+
+/// Dépense faite par le chauffeur (carburant, réparation…), ou saisie pour lui.
 class ExpenseForm extends StatefulWidget {
   final Profile driver, by;
   const ExpenseForm({super.key, required this.driver, required this.by});
@@ -341,27 +412,35 @@ class _ExpenseFormState extends State<ExpenseForm> {
   final _amount = TextEditingController();
   final _note = TextEditingController();
   final _form = GlobalKey<FormState>();
-  String _cat = expenseCategories.first;
+  String _cat = '';
   DateTime _date = DateTime.now();
-  Uint8List? _photo;
+  List<PickedPhoto> _photos = [];
   bool _busy = false;
 
   Future<void> _submit() async {
     if (!_form.currentState!.validate()) return;
+    if (_cat.length < 2) {
+      showError(context, 'Choisissez ou écrivez le type de dépense.');
+      return;
+    }
+    if (widget.driver.vehicleId == null) {
+      showError(context, 'Aucune voiture n\'est affectée à ce chauffeur.');
+      return;
+    }
     setState(() => _busy = true);
     try {
-      final path = _photo != null ? await Api.uploadPhoto(widget.by, 'depenses', _photo!) : null;
+      final photos = await Api.uploadPhotos(widget.by, 'depenses', _photos);
       await Api.addExpense(
+        ownerId: widget.driver.ownerId,
         driver: widget.driver,
-        by: widget.by,
         category: _cat,
         amount: int.parse(_amount.text),
         note: _note.text.trim().isEmpty ? null : _note.text.trim(),
-        photoPath: path,
+        photos: photos,
         date: _date,
       );
       if (!mounted) return;
-      showOk(context, 'Dépense enregistrée');
+      showOk(context, widget.by.isManager ? 'Dépense enregistrée' : 'Dépense envoyée pour validation');
       Navigator.pop(context, true);
     } catch (e) {
       if (mounted) showError(context, e);
@@ -376,21 +455,17 @@ class _ExpenseFormState extends State<ExpenseForm> {
         body: Form(
           key: _form,
           child: ListView(padding: const EdgeInsets.all(16), children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: expenseCategories
-                  .map((c) => ChoiceChip(label: Text(c), selected: _cat == c, onSelected: (_) => setState(() => _cat = c)))
-                  .toList(),
-            ),
+            CategoryPicker(base: expenseCategories, onChanged: (c) => _cat = c),
             const SizedBox(height: 14),
             AmountField(controller: _amount),
+            if (widget.by.canPickPastDates) ...[
+              const SizedBox(height: 12),
+              DateField(value: _date, onChanged: (d) => setState(() => _date = d)),
+            ],
             const SizedBox(height: 12),
-            DateField(value: _date, onChanged: (d) => setState(() => _date = d)),
+            MultiPhotoField(label: 'Photos : reçu, facture, panne…', onChanged: (p) => _photos = p),
             const SizedBox(height: 12),
-            PhotoField(label: 'Photo du reçu', onChanged: (b) => _photo = b),
-            const SizedBox(height: 12),
-            TextField(controller: _note, decoration: const InputDecoration(labelText: 'Détail (facultatif)'), maxLines: 2),
+            TextField(controller: _note, decoration: const InputDecoration(labelText: 'Commentaire (facultatif)'), maxLines: 3),
             const SizedBox(height: 20),
             FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Envoi…' : 'Enregistrer')),
           ]),
@@ -410,7 +485,7 @@ class ReportForm extends StatefulWidget {
 class _ReportFormState extends State<ReportForm> {
   late String _kind = widget.kind;
   final _body = TextEditingController();
-  Uint8List? _photo;
+  List<PickedPhoto> _photos = [];
   bool _busy = false;
 
   Future<void> _submit() async {
@@ -420,8 +495,8 @@ class _ReportFormState extends State<ReportForm> {
     }
     setState(() => _busy = true);
     try {
-      final path = _photo != null ? await Api.uploadPhoto(widget.author, 'signalements', _photo!) : null;
-      await Api.addReport(widget.author, _kind, _body.text.trim(), path);
+      final photos = await Api.uploadPhotos(widget.author, 'signalements', _photos);
+      await Api.addReport(widget.author, _kind, _body.text.trim(), photos);
       if (!mounted) return;
       showOk(context, 'Envoyé');
       Navigator.pop(context, true);
@@ -453,7 +528,7 @@ class _ReportFormState extends State<ReportForm> {
             ),
           ),
           const SizedBox(height: 12),
-          PhotoField(label: 'Photo (accident, panne, document…)', onChanged: (b) => _photo = b),
+          MultiPhotoField(label: 'Photos (accident, panne, document…)', onChanged: (p) => _photos = p),
           const SizedBox(height: 20),
           FilledButton(onPressed: _busy ? null : _submit, child: Text(_busy ? 'Envoi…' : 'Envoyer')),
         ]),
@@ -518,8 +593,9 @@ class ReportTile extends StatelessWidget {
         Row(children: [
           Muted('${dateShort(DateTime.parse(r['created_at'] as String).toLocal())} · ${timeOf(r['created_at'] as String)}'),
           const Spacer(),
-          PhotoButton(r['photo_path'] as String?),
+          
         ]),
+        PhotosView(photosOf(r), size: 56),
         if (action != null) action!,
       ]),
     );

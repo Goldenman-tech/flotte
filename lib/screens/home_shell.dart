@@ -6,6 +6,7 @@ import '../widgets.dart';
 import 'driver_screens.dart';
 import 'manager_screens.dart';
 import 'owner_screens.dart';
+import 'papers_screen.dart';
 import 'settings_screen.dart';
 
 class _Tab {
@@ -40,6 +41,7 @@ class _HomeShellState extends State<HomeShell> {
         _Tab('Aujourd\'hui', Icons.today_outlined, TodayScreen(driver: me, viewer: me)),
         _Tab('Dettes', Icons.event_busy_outlined, LedgerScreen(driver: me, viewer: me)),
         _Tab('Signaler', Icons.campaign_outlined, MyReportsScreen(me: me)),
+        _Tab('Papiers', Icons.badge_outlined, PapersScreen(member: me, viewer: me)),
         settings,
       ];
     }

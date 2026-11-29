@@ -104,33 +104,48 @@ jobs:
           echo "VERSION=${V%%+*}" >> "$GITHUB_ENV"
           echo "BUILD=${V##*+}" >> "$GITHUB_ENV"
 
+      # Un APK léger par type de processeur (+ un APK universel de secours).
       - name: Compiler l'APK
         run: |
-          flutter build apk --release \
-            --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
+          DEFINES="--dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
             --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }} \
             --dart-define=UPDATE_URL=https://github.com/${{ github.repository }}/releases/latest/download/version.json \
-            --dart-define=BUILD_YEAR=$(date +%Y)
+            --dart-define=BUILD_YEAR=$(date +%Y)"
+          flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/symbols $DEFINES
+          mkdir -p out
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk out/flotte.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk out/flotte-armv7.apk
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk out/flotte-x86_64.apk
+          flutter build apk --release --obfuscate --split-debug-info=build/symbols $DEFINES
+          cp build/app/outputs/flutter-apk/app-release.apk out/flotte-universel.apk
+          ls -la out
 
       - name: Préparer la publication
         env:
           NOTES: ${{ inputs.notes }}
           MANDATORY: ${{ inputs.obligatoire }}
         run: |
-          cp build/app/outputs/flutter-apk/app-release.apk flotte.apk
           MIN=1
           if [ "$MANDATORY" = "true" ]; then MIN=$BUILD; fi
+          BASE="https://github.com/${{ github.repository }}/releases/latest/download"
           python3 - <<EOF
           import json, os
+          base = "$BASE"
           json.dump({
             "version": os.environ["VERSION"],
             "build": int(os.environ["BUILD"]),
             "min_build": int("$MIN"),
-            "apk_url": "https://github.com/${{ github.repository }}/releases/latest/download/flotte.apk",
+            "apk_url": base + "/flotte.apk",
+            "apks": {
+              "arm64-v8a": base + "/flotte.apk",
+              "armeabi-v7a": base + "/flotte-armv7.apk",
+              "x86_64": base + "/flotte-x86_64.apk",
+              "universal": base + "/flotte-universel.apk",
+            },
             "notes": os.environ.get("NOTES") or "Améliorations et corrections.",
-          }, open("version.json", "w"), ensure_ascii=False, indent=2)
+          }, open("out/version.json", "w"), ensure_ascii=False, indent=2)
           EOF
-          cat version.json
+          cat out/version.json
 
       - name: Clé à sauvegarder (première fois)
         if: env.NEW_KEY == '1'
@@ -140,8 +155,9 @@ jobs:
           path: keystore-base64.txt
           retention-days: 1
 
+      # Un message de commit contenant [no-release] compile sans publier.
       - name: Publier la version
-        if: env.PUBLISH == '1'
+        if: env.PUBLISH == '1' && !contains(github.event.head_commit.message, '[no-release]')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}-b${{ env.BUILD }}
@@ -149,5 +165,8 @@ jobs:
           body: ${{ inputs.notes || 'Améliorations et corrections.' }}
           make_latest: true
           files: |
-            flotte.apk
-            version.json
+            out/flotte.apk
+            out/flotte-armv7.apk
+            out/flotte-x86_64.apk
+            out/flotte-universel.apk
+            out/version.json

@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'api.dart';
 import 'config.dart';
 import 'format.dart';
+import 'models.dart';
 import 'theme.dart';
 
 /// Logo FLOTTE (volant doré + nom espacé).
@@ -163,6 +162,7 @@ class StatusChip extends StatelessWidget {
       'validated' => ('validé', fc.ok),
       'rejected' => ('rejeté', fc.debt),
       'traite' => ('traité', fc.ok),
+      'rejete' => ('rejeté', fc.debt),
       'ouvert' => ('ouvert', fc.gold),
       _ => ('en attente', fc.gold),
     };
@@ -206,24 +206,71 @@ class AmountField extends StatelessWidget {
       );
 }
 
-/// Photo prise avec l'appareil photo de l'application uniquement (pas la galerie).
+/// Demande « Appareil photo » ou « Galerie » puis renvoie la photo choisie.
+Future<PickedPhoto?> pickPhoto(BuildContext context) async {
+  final source = await showModalBottomSheet<ImageSource>(
+    context: context,
+    showDragHandle: true,
+    builder: (ctx) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: Icon(Icons.photo_camera_outlined, color: ctx.fc.gold),
+          title: const Text('Appareil photo'),
+          subtitle: const Text('Photo prise sur le moment'),
+          onTap: () => Navigator.pop(ctx, ImageSource.camera),
+        ),
+        ListTile(
+          leading: Icon(Icons.photo_library_outlined, color: ctx.fc.gold),
+          title: const Text('Galerie'),
+          subtitle: const Text('Capture d\'écran, facture déjà enregistrée…'),
+          onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+        ),
+        const SizedBox(height: 8),
+      ]),
+    ),
+  );
+  if (source == null) return null;
+  final x = await ImagePicker().pickImage(source: source, imageQuality: 60, maxWidth: 1600);
+  if (x == null) return null;
+  return PickedPhoto(await x.readAsBytes(), source == ImageSource.camera ? 'camera' : 'gallery');
+}
+
+/// Pastille « sur le moment » / « galerie » (anti-fraude).
+class SourceBadge extends StatelessWidget {
+  final String source;
+  const SourceBadge(this.source, {super.key});
+  @override
+  Widget build(BuildContext context) {
+    final gallery = source == 'gallery';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.65), borderRadius: BorderRadius.circular(6)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(gallery ? Icons.photo_library_outlined : Icons.photo_camera_outlined, size: 11, color: Colors.white),
+        const SizedBox(width: 3),
+        Text(gallery ? 'galerie' : 'sur le moment', style: const TextStyle(fontSize: 9, color: Colors.white)),
+      ]),
+    );
+  }
+}
+
+/// Une seule photo (pièces d'identité) : appareil photo ou galerie.
 class PhotoField extends StatefulWidget {
   final String label;
-  final ValueChanged<Uint8List?> onChanged;
+  final ValueChanged<PickedPhoto?> onChanged;
   const PhotoField({super.key, required this.label, required this.onChanged});
   @override
   State<PhotoField> createState() => _PhotoFieldState();
 }
 
 class _PhotoFieldState extends State<PhotoField> {
-  Uint8List? bytes;
+  PickedPhoto? photo;
 
   Future<void> _take() async {
-    final x = await ImagePicker().pickImage(source: ImageSource.camera, imageQuality: 60, maxWidth: 1600);
-    if (x == null) return;
-    final b = await x.readAsBytes();
-    setState(() => bytes = b);
-    widget.onChanged(b);
+    final p = await pickPhoto(context);
+    if (p == null) return;
+    setState(() => photo = p);
+    widget.onChanged(p);
   }
 
   @override
@@ -238,23 +285,23 @@ class _PhotoFieldState extends State<PhotoField> {
           child: SizedBox(
             width: 64,
             height: 64,
-            child: bytes != null
-                ? Image.memory(bytes!, fit: BoxFit.cover)
-                : Container(color: fc.border, child: Icon(Icons.photo_camera_outlined, color: fc.gold)),
+            child: photo != null
+                ? Image.memory(photo!.bytes, fit: BoxFit.cover)
+                : Container(color: fc.border, child: Icon(Icons.add_a_photo_outlined, color: fc.gold)),
           ),
         ),
         const SizedBox(width: 12),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(widget.label, style: const TextStyle(fontWeight: FontWeight.w500)),
-            Muted(bytes == null ? 'Toucher pour prendre la photo' : 'Toucher pour reprendre'),
+            Muted(photo == null ? 'Toucher : appareil photo ou galerie' : 'Toucher pour remplacer'),
           ]),
         ),
-        if (bytes != null)
+        if (photo != null)
           IconButton(
             tooltip: 'Retirer',
             onPressed: () {
-              setState(() => bytes = null);
+              setState(() => photo = null);
               widget.onChanged(null);
             },
             icon: Icon(Icons.close, color: fc.muted),
@@ -264,35 +311,177 @@ class _PhotoFieldState extends State<PhotoField> {
   }
 }
 
-/// Bouton « Voir la photo » (lien sécurisé valable 1 h).
+/// Jusqu'à [max] photos : appareil photo ou galerie, chacune marquée de son origine.
+class MultiPhotoField extends StatefulWidget {
+  final String label;
+  final int max;
+  final ValueChanged<List<PickedPhoto>> onChanged;
+  const MultiPhotoField({super.key, required this.label, required this.onChanged, this.max = 5});
+  @override
+  State<MultiPhotoField> createState() => _MultiPhotoFieldState();
+}
+
+class _MultiPhotoFieldState extends State<MultiPhotoField> {
+  final photos = <PickedPhoto>[];
+
+  Future<void> _add() async {
+    final p = await pickPhoto(context);
+    if (p == null) return;
+    setState(() => photos.add(p));
+    widget.onChanged(List.of(photos));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fc = context.fc;
+    return Tile(
+      padding: const EdgeInsets.all(10),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: Text(widget.label, style: const TextStyle(fontWeight: FontWeight.w500))),
+          Muted('${photos.length}/${widget.max}'),
+        ]),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          for (var i = 0; i < photos.length; i++)
+            Stack(children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.memory(photos[i].bytes, width: 72, height: 72, fit: BoxFit.cover),
+              ),
+              Positioned(left: 3, bottom: 3, child: SourceBadge(photos[i].source)),
+              Positioned(
+                right: 0,
+                top: 0,
+                child: InkWell(
+                  onTap: () {
+                    setState(() => photos.removeAt(i));
+                    widget.onChanged(List.of(photos));
+                  },
+                  child: Container(
+                    decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                    padding: const EdgeInsets.all(2),
+                    child: const Icon(Icons.close, size: 16, color: Colors.white),
+                  ),
+                ),
+              ),
+            ]),
+          if (photos.length < widget.max)
+            InkWell(
+              onTap: _add,
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                width: 72,
+                height: 72,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: fc.gold.withValues(alpha: 0.6)),
+                ),
+                child: Icon(Icons.add_a_photo_outlined, color: fc.gold),
+              ),
+            ),
+        ]),
+      ]),
+    );
+  }
+}
+
+/// Miniatures de photos enregistrées ; toucher pour voir en grand.
+class PhotosView extends StatelessWidget {
+  final List<PhotoRef> photos;
+  final double size;
+  const PhotosView(this.photos, {super.key, this.size = 64});
+  @override
+  Widget build(BuildContext context) {
+    if (photos.isEmpty) return const SizedBox.shrink();
+    return Wrap(spacing: 6, runSpacing: 6, children: [
+      for (var i = 0; i < photos.length; i++)
+        InkWell(
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => PhotoViewer(photos: photos, initial: i)),
+          ),
+          child: Stack(children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(width: size, height: size, child: _SignedImage(photos[i].path, fit: BoxFit.cover)),
+            ),
+            Positioned(left: 2, bottom: 2, child: SourceBadge(photos[i].source)),
+          ]),
+        ),
+    ]);
+  }
+}
+
+class _SignedImage extends StatelessWidget {
+  final String path;
+  final BoxFit fit;
+  const _SignedImage(this.path, {this.fit = BoxFit.contain});
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String>(
+        future: Api.photoUrl(path),
+        builder: (context, s) {
+          if (!s.hasData) {
+            return Container(
+              color: context.fc.border,
+              alignment: Alignment.center,
+              child: s.hasError
+                  ? Icon(Icons.broken_image_outlined, color: context.fc.muted)
+                  : const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+            );
+          }
+          return Image.network(s.data!,
+              fit: fit,
+              errorBuilder: (_, __, ___) => Icon(Icons.broken_image_outlined, color: context.fc.muted),
+              loadingBuilder: (c, w, p) => p == null ? w : const Center(child: CircularProgressIndicator()));
+        },
+      );
+}
+
+/// Photos en plein écran (zoom avec deux doigts), à faire défiler.
+class PhotoViewer extends StatelessWidget {
+  final List<PhotoRef> photos;
+  final int initial;
+  final String? title;
+  const PhotoViewer({super.key, required this.photos, this.initial = 0, this.title});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          title: Text(title ?? 'Photos', style: const TextStyle(color: Colors.white)),
+        ),
+        body: PageView.builder(
+          controller: PageController(initialPage: initial),
+          itemCount: photos.length,
+          itemBuilder: (_, i) => Stack(children: [
+            Positioned.fill(child: InteractiveViewer(maxScale: 5, child: _SignedImage(photos[i].path))),
+            Positioned(
+              left: 12,
+              bottom: 24,
+              child: Transform.scale(scale: 1.6, alignment: Alignment.bottomLeft, child: SourceBadge(photos[i].source)),
+            ),
+          ]),
+        ),
+      );
+}
+
+/// Bouton « Voir la photo » (une ancienne photo seule).
 class PhotoButton extends StatelessWidget {
   final String? path;
-  const PhotoButton(this.path, {super.key});
+  final String label;
+  const PhotoButton(this.path, {super.key, this.label = 'Voir la photo'});
   @override
   Widget build(BuildContext context) {
     if (path == null) return const SizedBox.shrink();
     return TextButton.icon(
       icon: const Icon(Icons.image_outlined, size: 18),
-      label: const Text('Voir la photo'),
-      onPressed: () async {
-        try {
-          final url = await Api.photoUrl(path!);
-          if (!context.mounted) return;
-          showDialog(
-            context: context,
-            builder: (_) => Dialog(
-              clipBehavior: Clip.antiAlias,
-              child: InteractiveViewer(
-                child: Image.network(url, fit: BoxFit.contain,
-                    loadingBuilder: (c, w, p) =>
-                        p == null ? w : const SizedBox(height: 240, child: Center(child: CircularProgressIndicator()))),
-              ),
-            ),
-          );
-        } catch (e) {
-          if (context.mounted) showError(context, e);
-        }
-      },
+      label: Text(label),
+      onPressed: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => PhotoViewer(photos: [PhotoRef(path!, 'camera')], title: label)),
+      ),
     );
   }
 }
